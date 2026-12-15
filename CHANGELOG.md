@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-15
+
+Released as `v0.2.0`.
+
 Requires tide v0.2.0. The wire protocol and the `Hub` API are unchanged except as noted; see "Upgrade from v0.1" in the README before upgrading a database.
 
 ### Added
