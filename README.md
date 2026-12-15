@@ -1,3 +1,5 @@
+<img align="right" src="https://images.luminyra.dev/luminyra/github/crew/logo-v5.webp" alt="Two crossed wooden oars with red and amber blades." width="96" height="96">
+
 # crew
 
 [![Go Reference](https://pkg.go.dev/badge/github.com/luminyra/crew.svg)](https://pkg.go.dev/github.com/luminyra/crew)
@@ -47,6 +49,8 @@ twice. crew is built so that none of this confuses the backend.
 crew is built on [tide](https://github.com/luminyra/tide): every command is
 a tide process, and every change to it is a compare-and-set transition in
 PostgreSQL.
+
+<p align="center"><img src="https://images.luminyra.dev/luminyra/github/crew/cover.webp" alt="Two striped oars cross above a swirl of water." width="640"></p>
 
 ## Contents
 
@@ -153,6 +157,8 @@ err := w.Run(ctx) // drains and closes the session when ctx ends
 The runnable [examples](example_test.go) use the memory stores.
 
 ## The model
+
+<p align="center"><a href="https://images.luminyra.dev/luminyra/github/crew/demo.webp"><img src="https://images.luminyra.dev/luminyra/github/crew/demo.webp" alt="The hub delivers command req-42 to laptop-7. The executor acknowledges it before running uptime and returns a load of 0.4." width="760"></a></p>
 
 An **executor** is identified by an ID that your application issues, such
 as the subject of its API key. The gateway authenticates it; crew reads
