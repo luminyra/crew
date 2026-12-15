@@ -637,38 +637,6 @@ for tests and single-node programs. `crew.NewMemoryStore`, with
 `tide.NewMemoryStore`, suits unit tests; its transactions do not roll
 back.
 
-### Upgrade from v0.1
-
-crew v0.2 requires tide v0.2, drops the `crew_hold` table, and drops the
-`generation` column of `crew_interrupt`. A delivery is now a tide claim,
-so a command that v0.1 left `delivered` has no lease and would never
-return to the queue. Upgrade like this:
-
-1. Drain every executor (`hub.Drain`) and wait until no command is
-   `delivered`, and preferably none is `running`
-   (`hub.List(ctx, kind, crew.Query{States: ...})` for each kind). Stop
-   the v0.1 hubs. v0.1 and v0.2 hubs cannot run side by side.
-2. Upgrade tide's table as tide's README describes ("Upgrade from v0.1").
-3. Run `store.Upgrade()` once, then `store.Schema()`: `DROP TABLE IF EXISTS
-   crew_hold` and `ALTER TABLE crew_interrupt DROP COLUMN generation`
-   (`IF EXISTS` on PostgreSQL; SQLite needs 3.35 or later).
-4. Start the v0.2 hubs. Executors reconnect and open new sessions.
-
-Commands queued by v0.1 carry no tide labels. Any executor's claim
-considers them, and crew still checks their requirements in Go, so they
-reach only executors that meet them.
-
-v0.1 numbered deliveries in the command's data, v0.2 by the lease
-generation. A command still `running` or `unknown` across the upgrade
-keeps working only if its executor's delivery number matches; otherwise
-its result is refused as stale and the lease policy applies. To carry
-them over, also run, on PostgreSQL:
-
-```sql
-UPDATE tide_process SET lease_generation = (data->>'delivery')::bigint
-WHERE kind LIKE 'crew:%' AND state IN ('running', 'unknown') AND data ? 'delivery';
-```
-
 ### Retention
 
 Finished commands stay in tide's table; delete old ones as tide's README
@@ -709,7 +677,7 @@ handlers apply. crew does not import OpenTelemetry.
 
 | Task | API |
 | --- | --- |
-| Set up | `New`, `Config`, `Kind`, `Requirement`, `NewSQLStore`, `SQLConfig`, `SQLStore.Schema`, `SQLStore.Upgrade`, `NewMemoryStore` |
+| Set up | `New`, `Config`, `Kind`, `Requirement`, `NewSQLStore`, `SQLConfig`, `SQLStore.Schema`, `NewMemoryStore` |
 | Send and track commands | `Hub.Enqueue`, `Enqueue`, `Hub.Get`, `Hub.ByKey`, `Hub.List`, `Query`, `Page`, `Command`, `State` |
 | Control | `Hub.Cancel`, `Hub.Resolve`, `Resolution`, `Hub.Drain` |
 | Executors | `Hub.Executor`, `Hub.Executors`, `Executor`, `Capability`, `CompareVersions` |

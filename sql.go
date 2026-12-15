@@ -33,7 +33,6 @@ type SQLStore struct {
 	db       *cask.DB
 	postgres bool
 	exec     string
-	holdT    string // dropped by Upgrade
 	intr     string
 	index    string
 }
@@ -64,7 +63,7 @@ func NewSQLStore(db *cask.DB, cfg SQLConfig) (*SQLStore, error) {
 			return nil, invalid("table prefix %q", prefix)
 		}
 	}
-	s.exec, s.holdT, s.intr = prefix+"executor", prefix+"hold", prefix+"interrupt"
+	s.exec, s.intr = prefix+"executor", prefix+"interrupt"
 	s.index = parts[len(parts)-1]
 	return s, nil
 }
@@ -112,22 +111,6 @@ func (s *SQLStore) Schema() []string {
 	requested_at ` + ts + ` NOT NULL
 )`,
 		`CREATE INDEX IF NOT EXISTS ` + i + `interrupt_executor ON ` + s.intr + ` (executor, command_id)`,
-	}
-}
-
-// Upgrade returns the statements that upgrade crew v0.1 tables: they drop
-// the hold table, whose rows tide's leases replace, and the session
-// generation of interrupts. Run them once, after tide's upgrade and before
-// starting v0.2; see "Upgrade from v0.1" in the README. SQLite needs 3.35
-// or later.
-func (s *SQLStore) Upgrade() []string {
-	exists := " IF EXISTS"
-	if !s.postgres {
-		exists = ""
-	}
-	return []string{
-		`DROP TABLE IF EXISTS ` + s.holdT,
-		`ALTER TABLE ` + s.intr + ` DROP COLUMN` + exists + ` generation`,
 	}
 }
 

@@ -46,10 +46,6 @@ func TestSQLiteWorker(t *testing.T) {
 	testWorker(t, sqlite())
 }
 
-func TestSQLiteUpgrade(t *testing.T) {
-	testUpgrade(t, sqlite())
-}
-
 func TestSQLiteInvalid(t *testing.T) {
 	if _, err := crew.NewSQLStore(nil, crew.SQLConfig{}); !errors.Is(err, crew.ErrInvalid) {
 		t.Fatalf("nil DB: %v", err)
