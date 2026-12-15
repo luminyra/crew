@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-15
+
+Released as `v0.1.0`.
+
 ### Added
 
 - `Hub`, configured with command `Kind`s (idempotent, attempts, expiry, required capabilities), runs every command as a tide process: queued, delivered, running under a lease, then succeeded, failed, canceled, expired or unknown.
