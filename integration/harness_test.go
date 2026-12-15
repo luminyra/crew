@@ -3,8 +3,10 @@ package integration
 import (
 	"context"
 	"database/sql"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/luminyra/cask"
 	"github.com/luminyra/crew"
@@ -53,7 +55,7 @@ type fixture struct {
 	cs   *crew.SQLStore
 }
 
-var tables = []string{"tide_process", "crew_executor", "crew_hold", "crew_interrupt", "staged"}
+var tables = []string{"tide_process", "crew_executor", "crew_hold", "crew_interrupt", "staged"} // crew_hold: v0.1
 
 func (d database) fixture(t *testing.T, fresh bool) *fixture {
 	t.Helper()
@@ -91,6 +93,74 @@ func (d database) fixture(t *testing.T, fresh bool) *fixture {
 		}
 	}
 	return f
+}
+
+// testUpgrade upgrades crew v0.1 tables, holding a hold and an interrupt,
+// and checks that the hub works on them.
+func testUpgrade(t *testing.T, d database) {
+	ctx := t.Context()
+	pool := d.open(t)
+	for _, table := range tables {
+		if _, err := pool.ExecContext(ctx, "DROP TABLE IF EXISTS "+table); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bigint, ts := "BIGINT", "TIMESTAMPTZ"
+	now := any(time.Now().UTC())
+	if !d.postgres {
+		bigint, ts, now = "INTEGER", "INTEGER", time.Now().UnixMicro()
+	}
+	for _, stmt := range []string{
+		`CREATE TABLE crew_hold (command_id TEXT PRIMARY KEY, kind TEXT NOT NULL, executor TEXT NOT NULL,
+	generation ` + bigint + ` NOT NULL, delivery ` + bigint + ` NOT NULL, state TEXT NOT NULL, since ` + ts + ` NOT NULL)`,
+		`CREATE INDEX crew_hold_executor ON crew_hold (executor, command_id)`,
+		`CREATE TABLE crew_interrupt (command_id TEXT PRIMARY KEY, kind TEXT NOT NULL, executor TEXT NOT NULL,
+	generation ` + bigint + ` NOT NULL, delivery ` + bigint + ` NOT NULL, reason TEXT NOT NULL DEFAULT '',
+	requested_at ` + ts + ` NOT NULL)`,
+		`CREATE INDEX crew_interrupt_executor ON crew_interrupt (executor, command_id)`,
+	} {
+		if _, err := pool.ExecContext(ctx, stmt); err != nil {
+			t.Fatal(stmt, err)
+		}
+	}
+	insert := "INSERT INTO crew_interrupt VALUES ('old', 'job', 'e1', 1, 1, 'stop', $1)"
+	if !d.postgres {
+		insert = strings.ReplaceAll(insert, "$1", "?")
+	}
+	if _, err := pool.ExecContext(ctx, insert, now); err != nil {
+		t.Fatal(err)
+	}
+	f := d.fixture(t, false)
+	for _, stmt := range f.cs.Upgrade() {
+		if _, err := pool.ExecContext(ctx, stmt); err != nil {
+			t.Fatal(stmt, err)
+		}
+	}
+	engine, _ := tide.New(f.ts, tide.Config{})
+	hub, err := crew.New(crew.Config{Engine: engine, Store: f.cs, Kinds: []crew.Kind{{Name: "job"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, err := hub.Open(ctx, "e1", crew.Open{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, _ := hub.Enqueue(ctx, crew.Enqueue{Kind: "job"})
+	b, err := hub.Poll(ctx, o.Session, 1, 0)
+	if err != nil || len(b.Commands) != 1 {
+		t.Fatalf("poll %+v %v", b, err)
+	}
+	if _, err := hub.Cancel(ctx, "job", c.ID, "stop"); err != nil {
+		t.Fatal(err)
+	}
+	b, err = hub.Poll(ctx, o.Session, 0, 0)
+	if err != nil || len(b.Interrupts) != 1 || b.Interrupts[0].ID != c.ID || b.Interrupts[0].Delivery != 1 {
+		t.Fatalf("poll %+v %v", b, err)
+	}
+	var n int
+	if err := pool.QueryRowContext(ctx, "SELECT COUNT(*) FROM crew_interrupt").Scan(&n); err != nil || n != 1 {
+		t.Fatalf("interrupts %d %v", n, err)
+	}
 }
 
 func (f *fixture) staged(t *testing.T) []dove.Message {

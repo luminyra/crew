@@ -22,7 +22,8 @@ var (
 	quiet   = slog.New(slog.DiscardHandler)
 )
 
-// faultStore fails the n-th call of one method.
+// faultStore fails the n-th call of one method. With cancel set, it
+// cancels the context instead, so that the tide calls that follow fail.
 type faultStore struct {
 	*MemoryStore
 	mu     sync.Mutex
@@ -30,6 +31,7 @@ type faultStore struct {
 	n      int
 	calls  int
 	fired  bool
+	cancel context.CancelFunc
 }
 
 func (f *faultStore) fail(method string) error {
@@ -41,6 +43,10 @@ func (f *faultStore) fail(method string) error {
 	f.calls++
 	if f.calls == f.n {
 		f.fired = true
+		if f.cancel != nil {
+			f.cancel()
+			return nil
+		}
 		return errBoom
 	}
 	return nil
@@ -49,6 +55,11 @@ func (f *faultStore) fail(method string) error {
 func (f *faultStore) lockExecutor(ctx context.Context, id string, x bool) (executor, bool, error) {
 	if err := f.fail("lockExecutor"); err != nil {
 		return executor{}, false, err
+	}
+	if !x {
+		if err := f.fail("lockExecutorShared"); err != nil {
+			return executor{}, false, err
+		}
 	}
 	return f.MemoryStore.lockExecutor(ctx, id, x)
 }
@@ -79,34 +90,6 @@ func (f *faultStore) executors(ctx context.Context, after string, limit int) ([]
 		return nil, err
 	}
 	return f.MemoryStore.executors(ctx, after, limit)
-}
-
-func (f *faultStore) hold(ctx context.Context, c string) (hold, bool, error) {
-	if err := f.fail("hold"); err != nil {
-		return hold{}, false, err
-	}
-	return f.MemoryStore.hold(ctx, c)
-}
-
-func (f *faultStore) holds(ctx context.Context, e string) ([]hold, error) {
-	if err := f.fail("holds"); err != nil {
-		return nil, err
-	}
-	return f.MemoryStore.holds(ctx, e)
-}
-
-func (f *faultStore) putHold(ctx context.Context, h hold) error {
-	if err := f.fail("putHold"); err != nil {
-		return err
-	}
-	return f.MemoryStore.putHold(ctx, h)
-}
-
-func (f *faultStore) deleteHold(ctx context.Context, c string) (hold, bool, error) {
-	if err := f.fail("deleteHold"); err != nil {
-		return hold{}, false, err
-	}
-	return f.MemoryStore.deleteHold(ctx, c)
 }
 
 func (f *faultStore) interrupts(ctx context.Context, e string) ([]interrupt, error) {
@@ -185,6 +168,7 @@ func script(ctx context.Context, h *Hub, engine *tide.Engine, clock *testClock) 
 		refs = append(refs, Ref{Kind: "shell", ID: "missing", Delivery: 1})
 	}
 	_, _ = h.Ack(ctx, s, refs[0])
+	_, _ = h.Ack(ctx, s, refs[2])
 	_ = h.Progress(ctx, s, refs[0], jsontext.Value(`1`))
 	_ = h.Progress(ctx, s, refs[1], jsontext.Value(`2`))
 	_, _ = h.Finish(ctx, s, refs[0], Result{ID: "r", State: Succeeded})
@@ -215,15 +199,22 @@ func script(ctx context.Context, h *Hub, engine *tide.Engine, clock *testClock) 
 }
 
 func TestStoreFaults(t *testing.T) {
-	methods := []string{"lockExecutor", "reserve", "saveExecutor", "touch", "executors", "hold", "holds", "putHold",
-		"deleteHold", "interrupts", "putInterrupt", "deleteInterrupt"}
-	for _, m := range methods {
-		for n := 1; ; n++ {
-			fs := &faultStore{MemoryStore: NewMemoryStore(), method: m, n: n}
-			h, engine, clock := newTestHub(t, fs, nil)
-			script(t.Context(), h, engine, clock)
-			if !fs.fired {
-				break
+	methods := []string{"lockExecutor", "reserve", "saveExecutor", "touch", "executors", "interrupts", "putInterrupt",
+		"deleteInterrupt"}
+	for _, cancel := range []bool{false, true} {
+		for _, m := range methods {
+			for n := 1; ; n++ {
+				ctx, stop := context.WithCancel(t.Context())
+				fs := &faultStore{MemoryStore: NewMemoryStore(), method: m, n: n}
+				if cancel {
+					fs.cancel = stop
+				}
+				h, engine, clock := newTestHub(t, fs, nil)
+				script(ctx, h, engine, clock)
+				stop()
+				if !fs.fired {
+					break
+				}
 			}
 		}
 	}
@@ -335,35 +326,6 @@ func TestArgumentErrors(t *testing.T) {
 	h.cfg.Now = time.Now
 	if _, err := h.Poll(ctx3, s, 0, time.Second); !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("poll past deadline: %v", err)
-	}
-}
-
-func TestReleaseOddStates(t *testing.T) {
-	ctx := t.Context()
-	h, _, _ := newTestHub(t, NewMemoryStore(), nil)
-	c, _ := h.Enqueue(ctx, Enqueue{Kind: "shell"})
-	// Holds out of step with the command, or of unknown kinds, are dropped.
-	for _, hd := range []hold{
-		{Command: c.ID, Kind: "shell", Executor: "e1", Generation: 1, Delivery: 1, State: Running},
-		{Command: "gone", Kind: "shell", Executor: "e1", Generation: 1, Delivery: 1, State: Delivered},
-		{Command: "other", Kind: "retired", Executor: "e1", Generation: 1, Delivery: 1, State: Delivered},
-	} {
-		_ = h.store.putHold(ctx, hd)
-	}
-	if _, err := h.Open(ctx, "e1", Open{Resume: []Ref{{Kind: "retired", ID: "other", Delivery: 1}}}); err != nil {
-		t.Fatal(err)
-	}
-	if hs, _ := h.store.holds(ctx, "e1"); len(hs) != 0 {
-		t.Fatalf("holds %+v", hs)
-	}
-	// A transfer of a command whose delivery moved on fails over to a
-	// release.
-	_ = h.store.putHold(ctx, hold{Command: c.ID, Kind: "shell", Executor: "e1", Generation: 1, Delivery: 7, State: Delivered})
-	if _, err := h.Open(ctx, "e1", Open{Resume: []Ref{{Kind: "shell", ID: c.ID, Delivery: 7}}}); err != nil {
-		t.Fatal(err)
-	}
-	if moved, err := h.transfer(ctx, hold{Command: "nope", Kind: "shell"}, 3); moved || !errors.Is(err, ErrNotFound) {
-		t.Fatalf("transfer missing: %v %v", moved, err)
 	}
 }
 
@@ -626,7 +588,7 @@ func TestWorkerRetriesFailures(t *testing.T) {
 	<-started
 	// Fail the next result once: the worker retries it.
 	fs.mu.Lock()
-	fs.method, fs.n, fs.calls = "hold", 2, 0
+	fs.method, fs.n, fs.calls = "lockExecutorShared", 2, 0
 	fs.mu.Unlock()
 	close(finish)
 	deadline := time.Now().Add(10 * time.Second)

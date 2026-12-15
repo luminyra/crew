@@ -44,6 +44,10 @@ func TestIntegrationPostgres(t *testing.T) {
 	crewtest.Run(t, postgres().harness())
 }
 
+func TestIntegrationPostgresUpgrade(t *testing.T) {
+	testUpgrade(t, postgres())
+}
+
 func TestIntegrationPostgresWorker(t *testing.T) {
 	testWorker(t, postgres())
 }

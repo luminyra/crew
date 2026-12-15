@@ -46,6 +46,10 @@ func TestSQLiteWorker(t *testing.T) {
 	testWorker(t, sqlite())
 }
 
+func TestSQLiteUpgrade(t *testing.T) {
+	testUpgrade(t, sqlite())
+}
+
 func TestSQLiteInvalid(t *testing.T) {
 	if _, err := crew.NewSQLStore(nil, crew.SQLConfig{}); !errors.Is(err, crew.ErrInvalid) {
 		t.Fatalf("nil DB: %v", err)
@@ -72,11 +76,9 @@ func TestSQLiteStoreErrors(t *testing.T) {
 	for _, tc := range []struct {
 		table, replace string
 	}{
-		{"crew_hold", ""},
 		{"crew_interrupt", ""},
 		{"crew_executor", ""},
-		{"crew_hold", "CREATE TABLE crew_hold (command_id TEXT, kind TEXT, executor TEXT, generation TEXT, delivery INTEGER, state TEXT, since TEXT)"},
-		{"crew_interrupt", "CREATE TABLE crew_interrupt (command_id TEXT, kind TEXT, executor TEXT, generation TEXT, delivery INTEGER, reason TEXT, requested_at TEXT)"},
+		{"crew_interrupt", "CREATE TABLE crew_interrupt (command_id TEXT, kind TEXT, executor TEXT, delivery TEXT, reason TEXT, requested_at TEXT)"},
 		{"crew_executor", "CREATE TABLE crew_executor (id TEXT, generation TEXT, open INTEGER, draining INTEGER, capabilities TEXT, info TEXT, leaving TEXT, opened_at TEXT, seen_at TEXT, closed_at TEXT)"},
 	} {
 		f := sqlite().fixture(t, true)
@@ -98,8 +100,8 @@ func TestSQLiteStoreErrors(t *testing.T) {
 			if _, err := f.pool.ExecContext(ctx, tc.replace); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := f.pool.ExecContext(ctx, "INSERT INTO "+tc.table+" VALUES ('x', 'job', 'e1', 'bad', 1, 'x', 'bad'"+
-				map[bool]string{true: ", 'x', 'x', 'x')", false: ")"}[tc.table == "crew_executor"]); err != nil {
+			if _, err := f.pool.ExecContext(ctx, "INSERT INTO "+tc.table+" VALUES ('x', 'job', 'e1', 'bad', 'x', 'bad'"+
+				map[bool]string{true: ", 'x', 'x', 'x', 'x')", false: ")"}[tc.table == "crew_executor"]); err != nil {
 				t.Fatal(err)
 			}
 		}

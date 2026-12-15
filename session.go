@@ -1,7 +1,6 @@
 package crew
 
 import (
-	"cmp"
 	"context"
 	"encoding/json/jsontext"
 	"errors"
@@ -103,24 +102,21 @@ func (h *Hub) Open(ctx context.Context, executorID string, o Open) (Opened, erro
 		for _, r := range o.Resume {
 			resume[r.ID] = r
 		}
-		holds, err := h.store.holds(ctx, executorID)
+		held, err := h.leases(ctx, executorID)
 		if err != nil {
 			return err
 		}
-		for _, hd := range holds {
-			r, ok := resume[hd.Command]
-			if ok && r.Delivery == hd.Delivery {
-				moved, err := h.transfer(ctx, hd, e.Generation)
-				if err != nil {
+		for _, l := range held {
+			r, ok := resume[l.p.ID]
+			if ok && r.Kind == l.k.Name && r.Delivery == l.p.Lease.Generation {
+				if err := h.resume(ctx, l); err != nil {
 					return err
 				}
-				if moved {
-					out.Resumed = append(out.Resumed, r)
-					delete(resume, hd.Command)
-					continue
-				}
+				out.Resumed = append(out.Resumed, r)
+				delete(resume, r.ID)
+				continue
 			}
-			if err := h.release(ctx, hd, "session fenced"); err != nil {
+			if err := h.release(ctx, l, e.Generation-1, "session fenced"); err != nil {
 				return err
 			}
 		}
@@ -151,84 +147,70 @@ func (h *Hub) Open(ctx context.Context, executorID string, o Open) (Opened, erro
 	return out, nil
 }
 
-// transfer moves a hold to a new generation of its session and renews the
-// lease of a running command. It reports false when the command is no
-// longer held as recorded.
-func (h *Hub) transfer(ctx context.Context, hd hold, gen int64) (bool, error) {
-	k := h.kinds[hd.Kind]
-	if k == nil {
-		return false, nil
-	}
-	p, err := k.t.Get(ctx, hd.Command)
-	if err != nil {
-		return false, fromTide(err, "", hd.Command, hd.Delivery)
-	}
-	if p.Data.Delivery != hd.Delivery {
-		return false, nil
-	}
-	if State(p.State) == Running {
-		if _, err := k.t.Heartbeat(ctx, p.ID, p.Lease, h.cfg.LeaseTTL); err != nil {
-			return false, nil
-		}
-	}
-	hd.Generation = gen
-	return true, h.store.putHold(ctx, hd)
+// held is a command leased to an executor: delivered to or run by its
+// session. The lease owner is the executor; the executor row fences its
+// sessions, and Open resumes or releases what the previous one held.
+type held struct {
+	k *kind
+	p tide.Process[data]
 }
 
-// release returns a command that a session held, because the session
-// ended without it, per the kind's policy.
-func (h *Hub) release(ctx context.Context, hd hold, reason string) error {
-	k := h.kinds[hd.Kind]
-	if k == nil {
-		_, _, err := h.store.deleteHold(ctx, hd.Command)
-		return err
-	}
-	p, err := k.t.Get(ctx, hd.Command)
-	if errors.Is(err, tide.ErrNotFound) {
-		_, _, err = h.store.deleteHold(ctx, hd.Command)
-		return err
-	}
-	if err != nil {
-		return err
-	}
-	c := tide.Change[data]{Version: p.Version, Reason: reason}
-	var event string
-	switch State(p.State) {
-	case Delivered:
-		event, c.Deadline = evRelease, h.requeueDeadline(k, p)
-	case Running:
-		switch {
-		case k.Idempotent && p.Attempts < k.attempts():
-			event, c.Deadline = evRequeue, h.requeueDeadline(k, p)
-		case k.Idempotent:
-			event, c.Reason = evGiveUp, reasonExhausted
-		default:
-			event = evAbandon
+// leases lists the commands leased to the executor, kind by kind, oldest
+// first within a kind.
+func (h *Hub) leases(ctx context.Context, executorID string) ([]held, error) {
+	var out []held
+	for _, k := range h.order {
+		q := tide.Query{LeaseOwner: executorID, Limit: 1000}
+		for {
+			page, err := k.t.List(ctx, q)
+			if err != nil {
+				return nil, err
+			}
+			for _, p := range page.Items {
+				out = append(out, held{k, p})
+			}
+			if page.Next == "" {
+				break
+			}
+			q.After = page.Next
 		}
+	}
+	return out, nil
+}
+
+// resume renews the lease of a running command that a new session of its
+// executor takes over. A delivered one keeps its acknowledgement deadline.
+func (h *Hub) resume(ctx context.Context, l held) error {
+	if State(l.p.State) != Running {
+		return nil
+	}
+	_, err := l.k.t.Heartbeat(ctx, l.p.ID, l.p.Lease, h.cfg.LeaseTTL)
+	return err
+}
+
+// release returns a command that session gen of its executor held,
+// because the session ended without it, per the kind's policy. A command
+// that returns to the queue keeps its start deadline (Spec.DeadlineFor).
+func (h *Hub) release(ctx context.Context, l held, gen int64, reason string) error {
+	k, p := l.k, l.p
+	c := tide.Change[data]{Lease: p.Lease, Reason: reason}
+	var event string
+	switch {
+	case State(p.State) == Delivered:
+		event = evRelease
+	case k.Idempotent && p.Attempts < k.attempts():
+		event = evRequeue
+	case k.Idempotent:
+		event, c.Reason = evGiveUp, reasonExhausted
 	default:
-		// Out of step with the command: drop the hold.
-		_, _, err := h.store.deleteHold(ctx, hd.Command)
-		return err
+		event = evAbandon
 	}
 	if _, err := k.t.Fire(ctx, p.ID, event, c); err != nil {
 		return err
 	}
-	h.observeAfter(ctx, Event{Type: CommandReleased, Executor: hd.Executor, Generation: hd.Generation,
-		Kind: k.Name, Command: p.ID, Delivery: hd.Delivery, State: State(p.State)})
+	h.observeAfter(ctx, Event{Type: CommandReleased, Executor: p.Lease.Owner, Generation: gen,
+		Kind: k.Name, Command: p.ID, Delivery: p.Lease.Generation, State: State(p.State)})
 	return nil
-}
-
-// requeueDeadline is the deadline of a command returning to the queue: its
-// start deadline until it first ran, and then a fresh Expiry window, as
-// the sweeper gives it.
-func (h *Hub) requeueDeadline(k *kind, p tide.Process[data]) time.Time {
-	if p.Attempts == 0 {
-		return p.Data.Expires
-	}
-	if k.Expiry > 0 {
-		return h.now().Add(k.Expiry)
-	}
-	return time.Time{}
 }
 
 // current locks the executor and checks that s is its open session.
@@ -270,13 +252,13 @@ func (h *Hub) Close(ctx context.Context, s Session, leaving string) error {
 		if err := h.store.saveExecutor(ctx, e); err != nil {
 			return err
 		}
-		holds, err := h.store.holds(ctx, s.Executor)
+		held, err := h.leases(ctx, s.Executor)
 		if err != nil {
 			return err
 		}
-		for _, hd := range holds {
-			if hd.State == Delivered && hd.Generation == s.Generation {
-				if err := h.release(ctx, hd, "session closed"); err != nil {
+		for _, l := range held {
+			if State(l.p.State) == Delivered {
+				if err := h.release(ctx, l, s.Generation, "session closed"); err != nil {
 					return err
 				}
 			}
@@ -302,7 +284,8 @@ func (h *Hub) Heartbeat(ctx context.Context, s Session) (Status, error) {
 			return err
 		}
 		st.Draining = e.Draining
-		return h.alive(ctx, s)
+		_, err = h.alive(ctx, s)
+		return err
 	})
 	return st, h.reject(ctx, s, Ref{}, err)
 }
@@ -321,32 +304,30 @@ func (h *Hub) DrainSession(ctx context.Context, s Session) error {
 }
 
 // alive records the session's activity and renews the leases of its
-// running commands that are past half their TTL.
-func (h *Hub) alive(ctx context.Context, s Session) error {
+// running commands that are past half their TTL. It returns the commands
+// the executor holds.
+func (h *Hub) alive(ctx context.Context, s Session) ([]held, error) {
 	now := h.now()
 	if ok, err := h.store.touch(ctx, s.Executor, s.Generation, now); err != nil {
-		return err
+		return nil, err
 	} else if !ok {
-		return staleSession(s.Executor, s.Generation)
+		return nil, staleSession(s.Executor, s.Generation)
 	}
-	holds, err := h.store.holds(ctx, s.Executor)
+	held, err := h.leases(ctx, s.Executor)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	for _, hd := range holds {
-		k := h.kinds[hd.Kind]
-		if k == nil || hd.State != Running || hd.Generation != s.Generation {
+	for _, l := range held {
+		p := l.p
+		if State(p.State) != Running || p.Lease.Expires.Sub(now) > h.cfg.LeaseTTL/2 {
 			continue
 		}
-		p, err := k.t.Get(ctx, hd.Command)
-		if err != nil || State(p.State) != Running || p.Lease.Expires.Sub(now) > h.cfg.LeaseTTL/2 {
-			continue
-		}
-		if _, err := k.t.Heartbeat(ctx, p.ID, p.Lease, h.cfg.LeaseTTL); err != nil && !errors.Is(err, tide.ErrStaleLease) {
-			return err
+		if _, err := l.k.t.Heartbeat(ctx, p.ID, p.Lease, h.cfg.LeaseTTL); err != nil &&
+			!errors.Is(err, tide.ErrStaleLease) && !errors.Is(err, tide.ErrFinished) {
+			return nil, err // a lease the sweeper or a cancel just ended is no error
 		}
 	}
-	return nil
+	return held, nil
 }
 
 // Assignment is a command delivered to a session.
@@ -435,7 +416,8 @@ func (h *Hub) pollOnce(ctx context.Context, s Session, max int) (Batch, error) {
 		if err != nil {
 			return err
 		}
-		if err := h.alive(ctx, s); err != nil {
+		held, err := h.alive(ctx, s)
+		if err != nil {
 			return err
 		}
 		b.Draining = e.Draining
@@ -444,29 +426,17 @@ func (h *Hub) pollOnce(ctx context.Context, s Session, max int) (Batch, error) {
 			return err
 		}
 		for _, i := range ints {
-			if i.Generation == s.Generation {
-				b.Interrupts = append(b.Interrupts, Interrupt{Kind: i.Kind, ID: i.Command, Delivery: i.Delivery, Reason: i.Reason})
-			}
-		}
-		holds, err := h.store.holds(ctx, s.Executor)
-		if err != nil {
-			return err
+			b.Interrupts = append(b.Interrupts, Interrupt{Kind: i.Kind, ID: i.Command, Delivery: i.Delivery, Reason: i.Reason})
 		}
 		pending := 0
-		for _, hd := range holds {
-			k := h.kinds[hd.Kind]
-			if k == nil || hd.State != Delivered || hd.Generation != s.Generation {
+		for _, l := range held {
+			if State(l.p.State) != Delivered {
 				continue
 			}
 			pending++
-			if len(b.Commands) >= h.cfg.MaxBatch {
-				continue
+			if len(b.Commands) < h.cfg.MaxBatch {
+				b.Commands = append(b.Commands, assignment(l.k, l.p))
 			}
-			p, err := k.t.Get(ctx, hd.Command)
-			if err != nil || State(p.State) != Delivered {
-				continue
-			}
-			b.Commands = append(b.Commands, assignment(k, p))
 		}
 		want := min(max, h.cfg.MaxBatch) - pending
 		if e.Draining || want <= 0 {
@@ -490,7 +460,7 @@ func (h *Hub) pollOnce(ctx context.Context, s Session, max int) (Batch, error) {
 }
 
 func assignment(k *kind, p tide.Process[data]) Assignment {
-	a := Assignment{Kind: k.Name, ID: p.ID, Key: p.Key, Delivery: p.Data.Delivery, Attempt: p.Attempts + 1,
+	a := Assignment{Kind: k.Name, ID: p.ID, Key: p.Key, Delivery: p.Lease.Generation, Attempt: p.Attempts + 1,
 		Payload: compact(p.Data.Payload)}
 	if p.Attempts == 0 {
 		a.Expires = p.Data.Expires
@@ -498,91 +468,49 @@ func assignment(k *kind, p tide.Process[data]) Assignment {
 	return a
 }
 
-// candidate is a queued command an executor may take.
-type candidate struct {
-	k *kind
-	p tide.Process[data]
-}
-
-// deliver delivers up to want queued commands to the executor's session,
-// oldest first: those sent to it and those whose requirements its
-// capabilities meet.
+// deliver delivers up to want queued commands to the executor's session:
+// those sent to it and those whose requirements its capabilities meet. A
+// delivery claims the command for the executor with the ack timeout as the
+// lease, without counting an attempt. Each kind gives its oldest command
+// first, and the kinds take turns, so that one busy kind does not starve
+// the others. Commands past their start deadline are left to the sweeper.
 func (h *Hub) deliver(ctx context.Context, e executor, want int) ([]Assignment, error) {
-	now := h.now()
-	var found []candidate
-	for _, k := range h.order {
-		for _, subject := range []string{e.ID, anyExecutor} {
-			c, err := h.scan(ctx, k, subject, e.Capabilities, want, now)
-			if err != nil {
-				return nil, err
-			}
-			found = append(found, c...)
-		}
+	names := make([]string, 0, len(e.Capabilities)) // non-nil: no capabilities admits unlabeled commands only
+	for _, c := range e.Capabilities {
+		names = append(names, c.Name)
 	}
-	slices.SortFunc(found, func(a, b candidate) int { return cmp.Compare(a.p.ID, b.p.ID) })
+	claim := tide.Claim[data]{
+		Event: evDeliver, Owner: e.ID, TTL: h.cfg.AckTimeout,
+		Change: tide.Change[data]{Update: func(d *data) error { d.Holder = e.ID; return nil }},
+		Filter: tide.Filter[data]{
+			Subjects:    []string{e.ID, anyExecutor},
+			Within:      names,
+			SkipOverdue: true,
+			Match:       func(p tide.Process[data]) bool { return meets(e.Capabilities, p.Data.Requires) },
+		},
+	}
 	var out []Assignment
-	for _, c := range found {
-		if len(out) == want {
-			break
-		}
-		p, err := c.k.t.Fire(ctx, c.p.ID, evDeliver, tide.Change[data]{
-			Version: c.p.Version,
-			Update: func(d *data) error {
-				d.Holder, d.HolderGen, d.Delivery = e.ID, e.Generation, d.Delivery+1
-				return nil
-			},
-		})
-		if err != nil {
-			if errors.Is(err, tide.ErrConflict) || errors.Is(err, tide.ErrTransition) ||
-				errors.Is(err, tide.ErrDuplicate) || errors.Is(err, tide.ErrFinished) {
-				continue // another session or event got there first
-			}
-			return out, err
-		}
-		out = append(out, assignment(c.k, p))
-	}
-	return out, nil
-}
-
-// scan lists queued commands of a kind for subject that caps can run, up
-// to want, examining at most Config.ScanLimit. It expires commands found
-// past their deadline.
-func (h *Hub) scan(ctx context.Context, k *kind, subject string, caps []Capability, want int, now time.Time) ([]candidate, error) {
-	var out []candidate
-	q := tide.Query{States: []tide.State{tide.State(Queued)}, Subject: subject, Limit: min(100, h.cfg.ScanLimit)}
-	seen := 0
-	for seen < h.cfg.ScanLimit {
-		page, err := k.t.List(ctx, q)
-		if err != nil {
-			return nil, err
-		}
-		for _, p := range page.Items {
-			seen++
-			if p.Attempts == 0 && !p.Data.Expires.IsZero() && !now.Before(p.Data.Expires) {
-				if _, err := k.t.Fire(ctx, p.ID, evLapse, tide.Change[data]{Version: p.Version, Reason: "expired"}); err != nil &&
-					!errors.Is(err, tide.ErrConflict) && !errors.Is(err, tide.ErrTransition) &&
-					!errors.Is(err, tide.ErrFinished) && !errors.Is(err, tide.ErrDuplicate) {
-					return nil, err
-				}
+	kinds := slices.Clone(h.order)
+	for len(out) < want && len(kinds) > 0 {
+		for i := 0; i < len(kinds) && len(out) < want; {
+			p, err := kinds[i].t.ClaimNextWith(ctx, claim)
+			if errors.Is(err, tide.ErrNoWork) {
+				kinds = slices.Delete(kinds, i, i+1)
 				continue
 			}
-			if meets(caps, p.Data.Requires) {
-				out = append(out, candidate{k, p})
-				if len(out) == want {
-					return out, nil
-				}
+			if err != nil {
+				return out, err
 			}
+			out = append(out, assignment(kinds[i], p))
+			i++
 		}
-		if page.Next == "" {
-			break
-		}
-		q.After = page.Next
 	}
 	return out, nil
 }
 
 // locate reads the command a request names and checks that the session
-// holds it under the delivery. A command that ended returns ErrFinished.
+// holds it under the delivery: the executor holds the lease of that
+// generation. A command that ended returns ErrFinished.
 func (h *Hub) locate(ctx context.Context, s Session, r Ref) (*kind, tide.Process[data], error) {
 	k, err := h.kind(r.Kind)
 	if err != nil {
@@ -595,32 +523,34 @@ func (h *Hub) locate(ctx context.Context, s Session, r Ref) (*kind, tide.Process
 	if p.Finished() {
 		return k, p, finished(State(p.State), p.ID)
 	}
-	hd, ok, err := h.store.hold(ctx, r.ID)
-	if err != nil {
-		return nil, p, err
-	}
-	if !ok || hd.Executor != s.Executor || hd.Generation != s.Generation || hd.Delivery != r.Delivery ||
-		p.Data.Delivery != r.Delivery {
+	if p.Lease.Owner != s.Executor || p.Lease.Generation != r.Delivery {
 		return k, p, staleDelivery(r.ID, r.Delivery)
 	}
 	return k, p, nil
 }
 
 // claim acknowledges a delivered command for the session, and returns the
-// running command.
+// running command. The acknowledgement continues the delivery's lease, so
+// the delivery number stays; an acknowledgement deadline that passed
+// without the sweeper returning the command is renewed first.
 func (h *Hub) claim(ctx context.Context, k *kind, p tide.Process[data], s Session) (tide.Process[data], bool, error) {
 	if State(p.State) == Running {
 		return p, true, nil
 	}
-	q, err := k.t.Claim(ctx, p.ID, evAck, s.Executor, h.cfg.LeaseTTL)
-	if errors.Is(err, tide.ErrDuplicate) {
-		return q, true, nil
+	if !p.Lease.Held(h.now()) {
+		var err error
+		if p, err = k.t.Heartbeat(ctx, p.ID, p.Lease, h.cfg.AckTimeout); err != nil {
+			return p, false, fromTide(err, State(p.State), p.ID, p.Lease.Generation)
+		}
 	}
+	q, err := k.t.ClaimWith(ctx, p.ID, tide.Claim[data]{
+		Event: evAck, Owner: s.Executor, TTL: h.cfg.LeaseTTL, Change: tide.Change[data]{Lease: p.Lease},
+	})
 	if err != nil {
-		return q, false, fromTide(err, State(q.State), p.ID, p.Data.Delivery)
+		return q, false, fromTide(err, State(q.State), p.ID, p.Lease.Generation)
 	}
 	h.observeAfter(ctx, Event{Type: CommandAcked, Executor: s.Executor, Generation: s.Generation, Kind: k.Name,
-		Command: p.ID, Delivery: p.Data.Delivery, State: Running})
+		Command: p.ID, Delivery: p.Lease.Generation, State: Running})
 	return q, false, nil
 }
 
@@ -722,7 +652,7 @@ func (h *Hub) Finish(ctx context.Context, s Session, r Ref, res Result) (duplica
 		if err != nil {
 			return fromTide(err, "", r.ID, r.Delivery)
 		}
-		mine := p.Data.Holder == s.Executor && p.Data.Delivery == r.Delivery
+		mine := p.Data.Holder == s.Executor && p.Lease.Generation == r.Delivery
 		if p.Finished() {
 			if mine {
 				if err := h.store.deleteInterrupt(ctx, p.ID); err != nil {

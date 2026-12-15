@@ -6,6 +6,29 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+Requires tide v0.2.0. The wire protocol and the `Hub` API are unchanged except as noted; see "Upgrade from v0.1" in the README before upgrading a database.
+
+### Added
+
+- `SQLStore.Upgrade` returns the statements that upgrade v0.1 tables.
+
+### Changed
+
+- A delivery is a tide claim that counts no attempt, with `AckTimeout` as its lease; the acknowledgement continues that lease, and the delivery number is the lease generation. An ack timeout is the delivery lease expiring.
+- Polls claim queued commands with tide's filtered claims: the target and the required capability names are part of the claim query (commands store their requirement names as tide labels), and minimum versions are checked in Go. Each kind delivers its oldest command first and the kinds take turns within a poll, instead of strict oldest-first across kinds.
+- A command past its start deadline is no longer expired by the poll that finds it: it is skipped, and stays `queued` until the tide sweeper expires it.
+- Session ends release commands with `Leased` tide events, conditional on the executor's lease.
+- `crew_interrupt` has no `generation` column; a new session drops the interrupts of the previous one as before.
+
+### Removed
+
+- The `crew_hold` table: tide's lease owner records which executor holds a command (`Query.LeaseOwner`).
+- `Config.ScanLimit`.
+
+### Fixed
+
+- A command that the sweeper returned to the queue after an ack timeout got a fresh `Expiry` window; it now keeps its start deadline, as on the other ways back to the queue (`Spec.DeadlineFor`).
+
 ## [0.1.0] - 2026-12-15
 
 Released as `v0.1.0`.

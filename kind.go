@@ -77,22 +77,23 @@ func (st State) Final() bool {
 	return false
 }
 
-// Event names of the tide specs crew defines.
+// Event names of the tide specs crew defines. A delivery is a claim that
+// counts no attempt, with the ack timeout as its lease; the acknowledgement
+// continues that lease, so the lease generation numbers the delivery.
 const (
-	evDeliver   = "deliver"   // queued → delivered (signal)
-	evRedeliver = "redeliver" // delivered → queued (deadline: ack timeout)
-	evRelease   = "release"   // delivered → queued (signal: session ended)
-	evAck       = "ack"       // delivered → running (claim)
+	evDeliver   = "deliver"   // queued → delivered (claim, no attempt)
+	evRedeliver = "redeliver" // delivered → queued (lease expiry: ack timeout)
+	evRelease   = "release"   // delivered → queued (leased: session ended)
+	evAck       = "ack"       // delivered → running (claim, continues the delivery's lease)
 	evSucceed   = "succeed"   // running → succeeded (leased)
 	evFail      = "fail"      // running → failed (leased)
 	evRetry     = "retry"     // running → queued (lease expiry, idempotent)
 	evExhaust   = "exhaust"   // running → failed (lease expiry, idempotent, last)
 	evLose      = "lose"      // running → unknown (lease expiry, not idempotent)
-	evRequeue   = "requeue"   // running → queued (signal: session fenced, idempotent)
-	evGiveUp    = "giveup"    // running → failed (signal: fenced, attempts exhausted)
-	evAbandon   = "abandon"   // running → unknown (signal: fenced, not idempotent)
+	evRequeue   = "requeue"   // running → queued (leased: session fenced, idempotent)
+	evGiveUp    = "giveup"    // running → failed (leased: fenced, attempts exhausted)
+	evAbandon   = "abandon"   // running → unknown (leased: fenced, not idempotent)
 	evExpire    = "expire"    // queued → expired (deadline)
-	evLapse     = "lapse"     // queued → expired (signal: found expired)
 	evConfirm   = "confirm"   // unknown → succeeded
 	evDeny      = "deny"      // unknown → failed
 	evRerun     = "rerun"     // unknown → queued
@@ -111,10 +112,10 @@ type data struct {
 	Executor string         `json:"executor,omitempty"`
 	Requires []Requirement  `json:"requires,omitempty"`
 	Expires  time.Time      `json:"expires,omitzero"`
-	// Holder, HolderGen and Delivery describe the latest delivery.
-	Holder    string `json:"holder,omitempty"`
-	HolderGen int64  `json:"holder_generation,omitempty"`
-	Delivery  int64  `json:"delivery,omitempty"`
+	// Holder is the executor of the latest delivery. The lease names it
+	// only while the command is delivered or running; the generation, the
+	// delivery number, stays.
+	Holder string `json:"holder,omitempty"`
 	// ResultID identifies the accepted result, for duplicates.
 	ResultID string `json:"result_id,omitempty"`
 	Error    *Error `json:"error,omitempty"`
@@ -165,7 +166,7 @@ func (c Command) Finished() bool { return c.State.Final() }
 func (k *kind) command(p tide.Process[data]) Command {
 	return Command{
 		ID: p.ID, Kind: k.Name, Key: p.Key, Executor: p.Data.Executor, Requires: p.Data.Requires,
-		Payload: compact(p.Data.Payload), State: State(p.State), Holder: p.Data.Holder, Delivery: p.Data.Delivery,
+		Payload: compact(p.Data.Payload), State: State(p.State), Holder: p.Data.Holder, Delivery: p.Lease.Generation,
 		Attempts: p.Attempts, Progress: compact(p.Progress), Output: compact(p.Result),
 		Error: p.Data.Error, Reason: p.Reason, Version: p.Version, Expires: p.Data.Expires,
 		Created: p.Created, Updated: p.Updated, Ended: p.Ended,
@@ -225,14 +226,13 @@ func (h *Hub) spec(k Kind) tide.Spec[data] {
 		return out
 	}
 	events := []tide.Event{
-		{Name: evDeliver, From: st(Queued), To: tide.State(Delivered)},
-		{Name: evRedeliver, From: st(Delivered), To: tide.State(Queued), On: tide.Deadline},
-		{Name: evRelease, From: st(Delivered), To: tide.State(Queued)},
+		{Name: evDeliver, From: st(Queued), To: tide.State(Delivered), Claim: true, NoAttempt: true},
+		{Name: evRedeliver, From: st(Delivered), To: tide.State(Queued), On: tide.LeaseExpiry},
+		{Name: evRelease, From: st(Delivered), To: tide.State(Queued), Leased: true},
 		{Name: evAck, From: st(Delivered), To: tide.State(Running), Claim: true},
 		{Name: evSucceed, From: st(Running), To: tide.State(Succeeded), Leased: true},
 		{Name: evFail, From: st(Running), To: tide.State(Failed), Leased: true},
 		{Name: evExpire, From: st(Queued), To: tide.State(Expired), On: tide.Deadline},
-		{Name: evLapse, From: st(Queued), To: tide.State(Expired)},
 		{Name: evConfirm, From: st(Unknown), To: tide.State(Succeeded)},
 		{Name: evDeny, From: st(Unknown), To: tide.State(Failed)},
 		{Name: evRerun, From: st(Unknown), To: tide.State(Queued)},
@@ -241,18 +241,18 @@ func (h *Hub) spec(k Kind) tide.Spec[data] {
 		events = append(events,
 			tide.Event{Name: evRetry, From: st(Running), To: tide.State(Queued), On: tide.LeaseExpiry, MaxAttempts: k.attempts()},
 			tide.Event{Name: evExhaust, From: st(Running), To: tide.State(Failed), On: tide.LeaseExpiry},
-			tide.Event{Name: evRequeue, From: st(Running), To: tide.State(Queued)},
-			tide.Event{Name: evGiveUp, From: st(Running), To: tide.State(Failed)},
+			tide.Event{Name: evRequeue, From: st(Running), To: tide.State(Queued), Leased: true},
+			tide.Event{Name: evGiveUp, From: st(Running), To: tide.State(Failed), Leased: true},
 		)
 	} else {
 		events = append(events,
 			tide.Event{Name: evLose, From: st(Running), To: tide.State(Unknown), On: tide.LeaseExpiry},
-			tide.Event{Name: evAbandon, From: st(Running), To: tide.State(Unknown)},
+			tide.Event{Name: evAbandon, From: st(Running), To: tide.State(Unknown), Leased: true},
 		)
 	}
-	timeouts := map[tide.State]time.Duration{tide.State(Delivered): h.cfg.AckTimeout}
+	var timeouts map[tide.State]time.Duration
 	if k.Expiry > 0 {
-		timeouts[tide.State(Queued)] = k.Expiry
+		timeouts = map[tide.State]time.Duration{tide.State(Queued): k.Expiry}
 	}
 	return tide.Spec[data]{
 		Kind:      "crew:" + k.Name,
@@ -263,8 +263,17 @@ func (h *Hub) spec(k Kind) tide.Spec[data] {
 		Canceled:  tide.State(Canceled),
 		Events:    events,
 		Timeouts:  timeouts,
-		OnEnter: func(ctx context.Context, p tide.Process[data]) ([]dove.Message, error) {
-			return h.entered(ctx, k, p)
+		// A command keeps its start deadline until it first runs, however
+		// often it is delivered and returned; after a run, a return to the
+		// queue opens a new Expiry window (Timeouts).
+		DeadlineFor: func(e tide.Entry[data]) time.Time {
+			if e.Attempts == 0 {
+				return e.Data.Expires
+			}
+			return time.Time{}
+		},
+		OnEntry: func(ctx context.Context, e tide.Entry[data]) ([]dove.Message, error) {
+			return h.entered(ctx, k, e)
 		},
 	}
 }
@@ -289,45 +298,23 @@ type Notice struct {
 	Time     time.Time      `json:"time"`
 }
 
-// entered keeps crew's hold and interrupt rows in step with the command's
-// state, inside the transition's transaction, and stages the notice.
-func (h *Hub) entered(ctx context.Context, k Kind, p tide.Process[data]) ([]dove.Message, error) {
-	st := State(p.State)
+// entered writes the interrupt of a canceled command that an executor
+// held, inside the transition's transaction, wakes polls when a command is
+// queued, and stages the notice.
+func (h *Hub) entered(ctx context.Context, k Kind, e tide.Entry[data]) ([]dove.Message, error) {
+	p, st := e.Process, State(e.State)
 	switch st {
-	case Delivered:
-		if err := h.store.putHold(ctx, hold{
-			Command: p.ID, Kind: k.Name, Executor: p.Data.Holder, Generation: p.Data.HolderGen,
-			Delivery: p.Data.Delivery, State: Delivered, Since: p.Updated,
-		}); err != nil {
-			return nil, err
-		}
-	case Running:
-		hd, ok, err := h.store.hold(ctx, p.ID)
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			hd = hold{Command: p.ID, Kind: k.Name, Executor: p.Data.Holder, Generation: p.Data.HolderGen, Delivery: p.Data.Delivery}
-		}
-		hd.State, hd.Since = Running, p.Updated
-		if err := h.store.putHold(ctx, hd); err != nil {
-			return nil, err
-		}
-	default:
-		hd, ok, err := h.store.deleteHold(ctx, p.ID)
-		if err != nil {
-			return nil, err
-		}
-		if ok && st == Canceled {
+	case Queued:
+		h.store.afterCommit(ctx, h.wake)
+	case Canceled:
+		h.store.afterCommit(ctx, h.wake)
+		if e.PrevLease.Owner != "" {
 			if err := h.store.putInterrupt(ctx, interrupt{
-				Command: p.ID, Kind: k.Name, Executor: hd.Executor, Generation: hd.Generation,
-				Delivery: hd.Delivery, Reason: p.Reason, Requested: p.Updated,
+				Command: p.ID, Kind: k.Name, Executor: e.PrevLease.Owner, Delivery: e.PrevLease.Generation,
+				Reason: p.Reason, Requested: p.Updated,
 			}); err != nil {
 				return nil, err
 			}
-		}
-		if st == Queued || st == Canceled {
-			h.store.afterCommit(ctx, h.wake)
 		}
 	}
 	if h.cfg.Topic == "" || (!st.Final() && st != Unknown) {
@@ -335,7 +322,7 @@ func (h *Hub) entered(ctx context.Context, k Kind, p tide.Process[data]) ([]dove
 	}
 	body, err := json.Marshal(Notice{
 		ID: p.ID, Kind: k.Name, Key: p.Key, State: st, Version: p.Version, Executor: p.Data.Holder,
-		Delivery: p.Data.Delivery, Attempts: p.Attempts, Output: compact(p.Result),
+		Delivery: p.Lease.Generation, Attempts: p.Attempts, Output: compact(p.Result),
 		Error: p.Data.Error, Reason: p.Reason, Time: p.Updated,
 	})
 	if err != nil {

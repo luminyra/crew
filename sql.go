@@ -18,8 +18,8 @@ import (
 // SQLConfig configures a [SQLStore].
 type SQLConfig struct {
 	// Prefix starts the names of crew's tables, optionally with a schema,
-	// such as "ops.crew_". Empty means "crew_": the tables are crew_executor,
-	// crew_hold and crew_interrupt.
+	// such as "ops.crew_". Empty means "crew_": the tables are crew_executor
+	// and crew_interrupt.
 	Prefix string
 }
 
@@ -33,7 +33,7 @@ type SQLStore struct {
 	db       *cask.DB
 	postgres bool
 	exec     string
-	holdT    string
+	holdT    string // dropped by Upgrade
 	intr     string
 	index    string
 }
@@ -103,26 +103,31 @@ func (s *SQLStore) Schema() []string {
 	seen_at ` + ts + `,
 	closed_at ` + ts + `
 )`,
-		`CREATE TABLE IF NOT EXISTS ` + s.holdT + ` (
-	command_id TEXT PRIMARY KEY,
-	kind TEXT NOT NULL,
-	executor TEXT NOT NULL,
-	generation ` + bigint + ` NOT NULL,
-	delivery ` + bigint + ` NOT NULL,
-	state TEXT NOT NULL,
-	since ` + ts + ` NOT NULL
-)`,
-		`CREATE INDEX IF NOT EXISTS ` + i + `hold_executor ON ` + s.holdT + ` (executor, command_id)`,
 		`CREATE TABLE IF NOT EXISTS ` + s.intr + ` (
 	command_id TEXT PRIMARY KEY,
 	kind TEXT NOT NULL,
 	executor TEXT NOT NULL,
-	generation ` + bigint + ` NOT NULL,
 	delivery ` + bigint + ` NOT NULL,
 	reason TEXT NOT NULL DEFAULT '',
 	requested_at ` + ts + ` NOT NULL
 )`,
 		`CREATE INDEX IF NOT EXISTS ` + i + `interrupt_executor ON ` + s.intr + ` (executor, command_id)`,
+	}
+}
+
+// Upgrade returns the statements that upgrade crew v0.1 tables: they drop
+// the hold table, whose rows tide's leases replace, and the session
+// generation of interrupts. Run them once, after tide's upgrade and before
+// starting v0.2; see "Upgrade from v0.1" in the README. SQLite needs 3.35
+// or later.
+func (s *SQLStore) Upgrade() []string {
+	exists := " IF EXISTS"
+	if !s.postgres {
+		exists = ""
+	}
+	return []string{
+		`DROP TABLE IF EXISTS ` + s.holdT,
+		`ALTER TABLE ` + s.intr + ` DROP COLUMN` + exists + ` generation`,
 	}
 }
 
@@ -346,65 +351,7 @@ func (s *SQLStore) executors(ctx context.Context, after string, limit int) ([]ex
 	return out, nil
 }
 
-const holdCols = "command_id, kind, executor, generation, delivery, state, since"
-
-func scanHold(row scanner) (hold, error) {
-	var h hold
-	var st string
-	err := row.Scan(&h.Command, &h.Kind, &h.Executor, &h.Generation, &h.Delivery, &st, dbTime{&h.Since})
-	h.State = State(st)
-	return h, err
-}
-
-func (s *SQLStore) hold(ctx context.Context, command string) (hold, bool, error) {
-	h, err := scanHold(s.q(ctx).QueryRowContext(ctx, s.rebind("SELECT "+holdCols+" FROM "+s.holdT+" WHERE command_id = ?"), command))
-	if errors.Is(err, sql.ErrNoRows) {
-		return hold{}, false, nil
-	}
-	if err != nil {
-		return hold{}, false, errs.Wrap(err, "crew: read hold")
-	}
-	return h, true, nil
-}
-
-func (s *SQLStore) holds(ctx context.Context, executor string) ([]hold, error) {
-	rows, err := s.q(ctx).QueryContext(ctx, s.rebind("SELECT "+holdCols+" FROM "+s.holdT+" WHERE executor = ? ORDER BY command_id"), executor)
-	if err != nil {
-		return nil, errs.Wrap(err, "crew: list holds")
-	}
-	defer rows.Close()
-	var out []hold
-	for rows.Next() {
-		h, err := scanHold(rows)
-		if err != nil {
-			return nil, errs.Wrap(err, "crew: list holds")
-		}
-		out = append(out, h)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, errs.Wrap(err, "crew: list holds")
-	}
-	return out, nil
-}
-
-func (s *SQLStore) putHold(ctx context.Context, h hold) error {
-	_, err := s.execSQL(ctx, "save hold", "INSERT INTO "+s.holdT+" ("+holdCols+") VALUES (?, ?, ?, ?, ?, ?, ?) "+
-		"ON CONFLICT (command_id) DO UPDATE SET kind = excluded.kind, executor = excluded.executor, "+
-		"generation = excluded.generation, delivery = excluded.delivery, state = excluded.state, since = excluded.since",
-		h.Command, h.Kind, h.Executor, h.Generation, h.Delivery, string(h.State), s.timeArg(h.Since))
-	return err
-}
-
-func (s *SQLStore) deleteHold(ctx context.Context, command string) (hold, bool, error) {
-	h, ok, err := s.hold(ctx, command)
-	if err != nil || !ok {
-		return h, ok, err
-	}
-	_, err = s.execSQL(ctx, "delete hold", "DELETE FROM "+s.holdT+" WHERE command_id = ?", command)
-	return h, err == nil, err
-}
-
-const intCols = "command_id, kind, executor, generation, delivery, reason, requested_at"
+const intCols = "command_id, kind, executor, delivery, reason, requested_at"
 
 func (s *SQLStore) interrupts(ctx context.Context, executor string) ([]interrupt, error) {
 	rows, err := s.q(ctx).QueryContext(ctx, s.rebind("SELECT "+intCols+" FROM "+s.intr+" WHERE executor = ? ORDER BY command_id"), executor)
@@ -415,7 +362,7 @@ func (s *SQLStore) interrupts(ctx context.Context, executor string) ([]interrupt
 	var out []interrupt
 	for rows.Next() {
 		var i interrupt
-		if err := rows.Scan(&i.Command, &i.Kind, &i.Executor, &i.Generation, &i.Delivery, &i.Reason, dbTime{&i.Requested}); err != nil {
+		if err := rows.Scan(&i.Command, &i.Kind, &i.Executor, &i.Delivery, &i.Reason, dbTime{&i.Requested}); err != nil {
 			return nil, errs.Wrap(err, "crew: list interrupts")
 		}
 		out = append(out, i)
@@ -427,11 +374,10 @@ func (s *SQLStore) interrupts(ctx context.Context, executor string) ([]interrupt
 }
 
 func (s *SQLStore) putInterrupt(ctx context.Context, i interrupt) error {
-	_, err := s.execSQL(ctx, "save interrupt", "INSERT INTO "+s.intr+" ("+intCols+") VALUES (?, ?, ?, ?, ?, ?, ?) "+
+	_, err := s.execSQL(ctx, "save interrupt", "INSERT INTO "+s.intr+" ("+intCols+") VALUES (?, ?, ?, ?, ?, ?) "+
 		"ON CONFLICT (command_id) DO UPDATE SET kind = excluded.kind, executor = excluded.executor, "+
-		"generation = excluded.generation, delivery = excluded.delivery, reason = excluded.reason, "+
-		"requested_at = excluded.requested_at",
-		i.Command, i.Kind, i.Executor, i.Generation, i.Delivery, i.Reason, s.timeArg(i.Requested))
+		"delivery = excluded.delivery, reason = excluded.reason, requested_at = excluded.requested_at",
+		i.Command, i.Kind, i.Executor, i.Delivery, i.Reason, s.timeArg(i.Requested))
 	return err
 }
 

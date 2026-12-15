@@ -208,6 +208,13 @@ request about the command. **Acknowledging** a delivery starts an
 effect: an unacknowledged command is delivered again when the ack timeout
 passes or the session ends.
 
+In tide's terms, a delivery is a claim that counts no attempt: the
+executor takes the command's lease for `AckTimeout`, and the lease
+generation is the delivery number. The acknowledgement continues that
+lease as the execution's, under the same generation, and an ack timeout
+is the delivery lease expiring. The executor ID is the lease owner; the
+executor row tells its sessions apart.
+
 ## Guarantees
 
 1. **No loss.** A command leaves `delivered` only through an
@@ -221,8 +228,9 @@ passes or the session ends.
    transaction as its effect. A request racing a takeover is either
    applied before it, and then handled by it, or refused.
 3. **Holder checks.** A request about a command must come from the
-   session that holds it, under the current delivery number. tide's lease
-   generation guards the running attempt as well.
+   current session of the executor that holds its tide lease, under the
+   lease generation: the current delivery number. The same lease guards
+   the running attempt.
 4. **Idempotent requests.** A second acknowledgement of a delivery
    succeeds with `duplicate: true`. A result whose ID was accepted
    succeeds with `duplicate: true`, also from a later session of the same
@@ -238,7 +246,7 @@ passes or the session ends.
 7. **Durable notices.** With `Config.Topic` set, entering a final state
    or `unknown` stages a `Notice` in the transition's transaction. It is
    published if and only if the transition commits.
-8. **Restarts.** Sessions, holds, interrupts, leases and deadlines live in
+8. **Restarts.** Sessions, interrupts, leases and deadlines live in
    the database. A new hub on the same database continues every session
    and command, and its tide sweeper fires what came due meanwhile.
 
@@ -257,9 +265,12 @@ replicas' clocks within a fraction of the timeouts.
 | `Expiry` | none | How long a command may wait to start. `Enqueue.Expires` overrides it per command |
 | `Requires` | none | Capabilities every command of the kind needs |
 
-Expiry bounds the wait for the first start. A command that ran and is
-queued again gets a fresh `Expiry` window, or none if the kind has no
-`Expiry`.
+Expiry bounds the wait for the first start. A command that returns to the
+queue before it ran, after an ack timeout or the end of its session,
+keeps its deadline. A command that ran and is queued again gets a fresh
+`Expiry` window, or none if the kind has no `Expiry`. A command past its
+deadline is never delivered; it stays `queued` until the tide sweeper
+expires it.
 
 ### Route by capability
 
@@ -268,8 +279,13 @@ optional versions. A command's requirements are its kind's plus
 `Enqueue.Requires`. A requirement is met by a capability of that name
 whose version is at least `MinVersion`; versions compare as dotted
 numbers, so `1.10` is above `1.9`. A command with `Enqueue.Executor` goes
-only to that executor, which must still meet its requirements. Commands
-are delivered oldest first.
+only to that executor, which must still meet its requirements.
+
+Each kind delivers its oldest command first. When a poll asks for
+several commands, the kinds take turns in `Config.Kinds` order, one
+command each, until the poll is full or no kind has more for the
+executor. So a backlog of one kind does not hold back the others, but
+commands of different kinds are not delivered in strict enqueue order.
 
 ### Cancel a command
 
@@ -337,7 +353,6 @@ twice; deduplicate by `ID` and `Version`.
 | `MaxPollWait` | 25 s | The longest a poll waits |
 | `PollInterval` | 2 s | How often a waiting poll or WebSocket checks the database, for work enqueued on other replicas |
 | `MaxBatch` | 32 | Commands per poll |
-| `ScanLimit` | 500 | Queued commands per kind and target that one poll examines |
 
 Keep `MaxPollWait < HeartbeatTimeout < LeaseTTL`. Polls and heartbeats
 renew the leases of a session's running commands once less than half of
@@ -602,24 +617,59 @@ payload. A handler panic fails the command with code `panic`.
 
 `crew.NewSQLStore(db, crew.SQLConfig{})` uses the cask DB that tide's SQL
 store uses, so crew's rows and the commands change in one transaction.
-`store.Schema()` returns `CREATE ... IF NOT EXISTS` statements for three
+`store.Schema()` returns `CREATE ... IF NOT EXISTS` statements for two
 tables, prefixed `crew_` by default (`SQLConfig.Prefix`, optionally with
 a schema):
 
 | Table | Rows |
 | --- | --- |
 | `crew_executor` | One per executor: generation, open, draining, capabilities, info, times |
-| `crew_hold` | One per delivered or running command: the session and delivery holding it |
 | `crew_interrupt` | One per interrupt not yet acknowledged |
 
-The commands themselves are rows of tide's table. crew keeps `crew_hold`
-in step with them from tide's `OnEnter` hook, inside every transition,
-including those the sweeper fires.
+The commands themselves are rows of tide's table. Their tide lease records
+which executor holds each delivered or running command, under which
+delivery number; tide's `labels` column holds the names of the
+capabilities a command requires. crew writes an interrupt from tide's
+`OnEntry` hook when a held command is canceled, inside the transition.
 
 PostgreSQL is the production target. SQLite works with one connection,
 for tests and single-node programs. `crew.NewMemoryStore`, with
 `tide.NewMemoryStore`, suits unit tests; its transactions do not roll
 back.
+
+### Upgrade from v0.1
+
+crew v0.2 requires tide v0.2, drops the `crew_hold` table, and drops the
+`generation` column of `crew_interrupt`. A delivery is now a tide claim,
+so a command that v0.1 left `delivered` has no lease and would never
+return to the queue. Upgrade like this:
+
+1. Drain every executor (`hub.Drain`) and wait until no command is
+   `delivered`, and preferably none is `running`
+   (`hub.List(ctx, kind, crew.Query{States: ...})` for each kind). Stop
+   the v0.1 hubs. v0.1 and v0.2 hubs cannot run side by side.
+2. Upgrade tide's table as tide's README describes ("Upgrade from v0.1").
+3. Run `store.Upgrade()` once, then `store.Schema()`: `DROP TABLE IF EXISTS
+   crew_hold` and `ALTER TABLE crew_interrupt DROP COLUMN generation`
+   (`IF EXISTS` on PostgreSQL; SQLite needs 3.35 or later).
+4. Start the v0.2 hubs. Executors reconnect and open new sessions.
+
+Commands queued by v0.1 carry no tide labels. Any executor's claim
+considers them, and crew still checks their requirements in Go, so they
+reach only executors that meet them.
+
+v0.1 numbered deliveries in the command's data, v0.2 by the lease
+generation. A command still `running` or `unknown` across the upgrade
+keeps working only if its executor's delivery number matches; otherwise
+its result is refused as stale and the lease policy applies. To carry
+them over, also run, on PostgreSQL:
+
+```sql
+UPDATE tide_process SET lease_generation = (data->>'delivery')::bigint
+WHERE kind LIKE 'crew:%' AND state IN ('running', 'unknown') AND data ? 'delivery';
+```
+
+### Retention
 
 Finished commands stay in tide's table; delete old ones as tide's README
 describes. Executor rows stay until you delete them.
@@ -641,11 +691,13 @@ handlers apply. crew does not import OpenTelemetry.
 
 ## Limits
 
-- Routing by capability lists queued commands and filters them in Go:
-  each poll examines up to `ScanLimit` queued commands per kind and target
-  (the executor and "any"). A backlog of commands that no online executor
-  can run, larger than that, can hide newer runnable ones. Prefer
-  targeted commands or separate kinds for disjoint executor pools.
+- Routing by capability runs in the delivery's claim query: the target
+  (the executor or "any") and the capability names are SQL conditions,
+  and only the minimum versions are checked in Go, over at most 100
+  candidates per kind and claim (tide's `Filter.Scan`). A backlog of more
+  than that whose versions no online executor meets can hide newer
+  runnable commands of the kind. Prefer separate kinds, or capability
+  names, for disjoint executor pools.
 - Work enqueued on another replica reaches waiting polls within
   `PollInterval`; work enqueued through the same `Hub` wakes them at once.
 - Each poll is a database transaction that locks the executor row. A
@@ -657,7 +709,7 @@ handlers apply. crew does not import OpenTelemetry.
 
 | Task | API |
 | --- | --- |
-| Set up | `New`, `Config`, `Kind`, `Requirement`, `NewSQLStore`, `SQLConfig`, `SQLStore.Schema`, `NewMemoryStore` |
+| Set up | `New`, `Config`, `Kind`, `Requirement`, `NewSQLStore`, `SQLConfig`, `SQLStore.Schema`, `SQLStore.Upgrade`, `NewMemoryStore` |
 | Send and track commands | `Hub.Enqueue`, `Enqueue`, `Hub.Get`, `Hub.ByKey`, `Hub.List`, `Query`, `Page`, `Command`, `State` |
 | Control | `Hub.Cancel`, `Hub.Resolve`, `Resolution`, `Hub.Drain` |
 | Executors | `Hub.Executor`, `Hub.Executors`, `Executor`, `Capability`, `CompareVersions` |

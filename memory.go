@@ -17,13 +17,12 @@ type MemoryStore struct {
 
 	mu       sync.Mutex // guards the maps
 	execRows map[string]executor
-	holdRows map[string]hold
 	intRows  map[string]interrupt
 }
 
 // NewMemoryStore returns an empty store.
 func NewMemoryStore() *MemoryStore {
-	return &MemoryStore{execRows: map[string]executor{}, holdRows: map[string]hold{}, intRows: map[string]interrupt{}}
+	return &MemoryStore{execRows: map[string]executor{}, intRows: map[string]interrupt{}}
 }
 
 type memoryTxKey struct{ m *MemoryStore }
@@ -82,41 +81,6 @@ func (m *MemoryStore) executors(_ context.Context, after string, limit int) ([]e
 	}
 	slices.SortFunc(out, func(a, b executor) int { return cmp.Compare(a.ID, b.ID) })
 	return out[:min(limit, len(out))], nil
-}
-
-func (m *MemoryStore) hold(_ context.Context, command string) (hold, bool, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	h, ok := m.holdRows[command]
-	return h, ok, nil
-}
-
-func (m *MemoryStore) holds(_ context.Context, executor string) ([]hold, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	var out []hold
-	for _, h := range m.holdRows {
-		if h.Executor == executor {
-			out = append(out, h)
-		}
-	}
-	slices.SortFunc(out, func(a, b hold) int { return cmp.Compare(a.Command, b.Command) })
-	return out, nil
-}
-
-func (m *MemoryStore) putHold(_ context.Context, h hold) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.holdRows[h.Command] = h
-	return nil
-}
-
-func (m *MemoryStore) deleteHold(_ context.Context, command string) (hold, bool, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	h, ok := m.holdRows[command]
-	delete(m.holdRows, command)
-	return h, ok, nil
 }
 
 func (m *MemoryStore) interrupts(_ context.Context, executor string) ([]interrupt, error) {

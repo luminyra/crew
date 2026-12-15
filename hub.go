@@ -21,7 +21,7 @@ type Config struct {
 	// returns unacknowledged commands to the queue, fires lease expiries
 	// and expires commands.
 	Engine *tide.Engine
-	// Store keeps executors, holds and interrupts: a [SQLStore] on the
+	// Store keeps executors and interrupts: a [SQLStore] on the
 	// cask DB of the engine's tide SQL store, or a [MemoryStore] with a
 	// tide memory store.
 	Store Store
@@ -51,9 +51,6 @@ type Config struct {
 	PollInterval time.Duration
 	// MaxBatch caps the commands one poll returns. Zero means 32.
 	MaxBatch int
-	// ScanLimit caps how many queued commands of a kind a poll examines
-	// for an executor, per target. Zero means 500.
-	ScanLimit int
 	// Now returns the current time. Nil uses time.Now. Give the engine the
 	// same clock.
 	Now func() time.Time
@@ -129,8 +126,8 @@ func New(cfg Config) (*Hub, error) {
 			return nil, invalid("negative duration %v", d)
 		}
 	}
-	if cfg.MaxBatch < 0 || cfg.ScanLimit < 0 {
-		return nil, invalid("negative MaxBatch or ScanLimit")
+	if cfg.MaxBatch < 0 {
+		return nil, invalid("negative MaxBatch")
 	}
 	defaults(&cfg.AckTimeout, 30*time.Second)
 	defaults(&cfg.LeaseTTL, time.Minute)
@@ -138,7 +135,6 @@ func New(cfg Config) (*Hub, error) {
 	defaults(&cfg.MaxPollWait, 25*time.Second)
 	defaults(&cfg.PollInterval, 2*time.Second)
 	defaults(&cfg.MaxBatch, 32)
-	defaults(&cfg.ScanLimit, 500)
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
@@ -267,7 +263,7 @@ func (h *Hub) Enqueue(ctx context.Context, e Enqueue) (Command, error) {
 	}
 	var out Command
 	err = h.store.tx(ctx, func(ctx context.Context) error {
-		p, err := k.t.Start(ctx, tide.Start[data]{Key: e.Key, Subject: subject, Data: d, Deadline: d.Expires})
+		p, err := k.t.Start(ctx, tide.Start[data]{Key: e.Key, Subject: subject, Labels: labels(d.Requires), Data: d})
 		out = k.command(p)
 		if errors.Is(err, tide.ErrDuplicate) {
 			return errs.Errorf("%w: kind %s key %s", ErrDuplicate, e.Kind, e.Key)
@@ -286,6 +282,16 @@ func (h *Hub) Enqueue(ctx context.Context, e Enqueue) (Command, error) {
 		return Command{}, err
 	}
 	return out, nil
+}
+
+// labels are the names of a command's requirements, which tide indexes so
+// that a delivery claims only commands within an executor's capabilities.
+func labels(reqs []Requirement) []string {
+	out := make([]string, 0, len(reqs))
+	for _, r := range reqs {
+		out = append(out, r.Name)
+	}
+	return out
 }
 
 func encodePayload(v any) (jsontext.Value, error) {
@@ -398,7 +404,7 @@ func (h *Hub) Cancel(ctx context.Context, kindName, id, reason string) (Command,
 			return fromTide(err, out.State, id, 0)
 		}
 		h.observeAfter(ctx, Event{Type: CommandCanceled, Kind: k.Name, Command: id, Executor: p.Data.Holder,
-			Delivery: p.Data.Delivery, State: Canceled})
+			Delivery: p.Lease.Generation, State: Canceled})
 		return nil
 	})
 	if err != nil && out.ID == "" {

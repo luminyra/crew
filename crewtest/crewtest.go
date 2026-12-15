@@ -218,6 +218,9 @@ func Run(t *testing.T, h Harness) {
 		"CloseReleases":        closeReleases,
 		"ResolveUnknown":       resolveUnknown,
 		"ExecutorsAndPresence": executorsAndPresence,
+		"ExpiryKept":           expiryKept,
+		"LateAck":              lateAck,
+		"KindsTakeTurns":       kindsTakeTurns,
 	}
 	for name, fn := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -512,14 +515,89 @@ func expiry(t *testing.T, f *Fixture) {
 	if got.State != crew.Expired {
 		t.Fatalf("command %+v", got)
 	}
-	// A command found past its deadline is never delivered.
+	// A command past its deadline is never delivered; the sweeper expires
+	// it.
 	late := f.Enqueue(crew.Enqueue{Kind: "shell", Expires: f.Clock.Now().Add(time.Second)})
 	f.Clock.Advance(2 * time.Second)
 	s := f.Open("e1").Session
 	if b := f.Poll(s, 4); len(b.Commands) != 0 {
 		t.Fatalf("delivered %+v", b)
 	}
+	f.Sweep(0)
 	wantState(t, f.State(crew.Ref{Kind: "shell", ID: late.ID}), crew.Expired)
+}
+
+// expiryKept checks that a command returned to the queue before it ran
+// keeps its start deadline, whether the sweeper returned it after the ack
+// timeout or its session ended.
+func expiryKept(t *testing.T, f *Fixture) {
+	ctx := t.Context()
+	swept := f.Enqueue(crew.Enqueue{Kind: "fetch"}) // expires in a minute
+	released := f.Enqueue(crew.Enqueue{Kind: "fetch"})
+	f.Clock.Advance(30 * time.Second)
+	s := f.Open("e1").Session
+	if b := f.Poll(s, 1); len(b.Commands) != 1 || b.Commands[0].ID != swept.ID {
+		t.Fatalf("batch %+v", b)
+	}
+	f.Sweep(11 * time.Second) // past the ack timeout
+	wantState(t, f.State(crew.Ref{Kind: "fetch", ID: swept.ID}), crew.Queued)
+	if b := f.Poll(s, 2); len(b.Commands) != 2 {
+		t.Fatalf("batch %+v", b)
+	}
+	if err := f.Hub.Close(ctx, s, "bye"); err != nil {
+		t.Fatal(err)
+	}
+	f.Sweep(20 * time.Second) // past the minute from enqueueing
+	for _, c := range []crew.Command{swept, released} {
+		got, _ := f.Hub.Get(ctx, "fetch", c.ID)
+		if got.State != crew.Expired || got.Delivery != 2-boolInt(c.ID == released.ID) {
+			t.Fatalf("command %+v", got)
+		}
+	}
+}
+
+func boolInt(b bool) int64 {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// lateAck checks that an acknowledgement after the ack timeout, before the
+// sweeper returned the command, starts it under the same delivery.
+func lateAck(t *testing.T, f *Fixture) {
+	ctx := t.Context()
+	f.Enqueue(crew.Enqueue{Kind: "shell"})
+	s := f.Open("e1").Session
+	r := ref(f.Poll(s, 1).Commands[0])
+	f.Clock.Advance(11 * time.Second)
+	if dup, err := f.Hub.Ack(ctx, s, r); err != nil || dup {
+		t.Fatalf("late ack: %v %v", dup, err)
+	}
+	f.Sweep(0)
+	wantState(t, f.State(r), crew.Running)
+	if _, err := f.Hub.Finish(ctx, s, r, ok(r, "r")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// kindsTakeTurns checks that a poll delivers each kind's oldest command
+// first, and that the kinds take turns.
+func kindsTakeTurns(t *testing.T, f *Fixture) {
+	var shells []crew.Command
+	for range 3 {
+		shells = append(shells, f.Enqueue(crew.Enqueue{Kind: "shell"}))
+	}
+	fetch := f.Enqueue(crew.Enqueue{Kind: "fetch"})
+	s := f.Open("e1").Session
+	b := f.Poll(s, 2)
+	if len(b.Commands) != 2 || b.Commands[0].ID != shells[0].ID || b.Commands[1].ID != fetch.ID {
+		t.Fatalf("batch %+v", b.Commands)
+	}
+	b = f.Poll(s, 4)
+	if len(b.Commands) != 4 || b.Commands[2].ID != shells[1].ID || b.Commands[3].ID != shells[2].ID {
+		t.Fatalf("batch %+v", b.Commands)
+	}
 }
 
 func draining(t *testing.T, f *Fixture) {
