@@ -7,7 +7,6 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 	"time"
 
@@ -43,12 +42,12 @@ func NewSQLStore(db *cask.DB, cfg SQLConfig) (*SQLStore, error) {
 		return nil, invalid("nil cask DB")
 	}
 	s := &SQLStore{db: db}
-	switch name := db.Dialect().Name(); name {
-	case "postgresql":
+	switch d := db.Dialect(); {
+	case d.Is(cask.Postgres):
 		s.postgres = true
-	case "sqlite":
+	case d.Is(cask.SQLite):
 	default:
-		return nil, invalid("unsupported dialect %q", name)
+		return nil, invalid("unsupported dialect %q", d.Name())
 	}
 	prefix := cfg.Prefix
 	if prefix == "" {
@@ -136,41 +135,12 @@ func (s *SQLStore) q(ctx context.Context) cask.Querier {
 	return s.db.Pool()
 }
 
-// rebind turns ? placeholders into $n on PostgreSQL.
-func (s *SQLStore) rebind(query string) string {
-	if !s.postgres {
-		return query
-	}
-	var b strings.Builder
-	n := 0
-	for _, c := range query {
-		if c == '?' {
-			n++
-			b.WriteByte('$')
-			b.WriteString(strconv.Itoa(n))
-			continue
-		}
-		b.WriteRune(c)
-	}
-	return b.String()
-}
-
 func (s *SQLStore) execSQL(ctx context.Context, op, query string, args ...any) (sql.Result, error) {
-	res, err := s.q(ctx).ExecContext(ctx, s.rebind(query), args...)
+	res, err := s.q(ctx).ExecContext(ctx, s.db.Dialect().Rebind(query), args...)
 	if err != nil {
 		return nil, errs.Wrap(err, "crew: "+op)
 	}
 	return res, nil
-}
-
-func (s *SQLStore) timeArg(t time.Time) any {
-	if t.IsZero() {
-		return nil
-	}
-	if s.postgres {
-		return t.UTC()
-	}
-	return t.UnixMicro()
 }
 
 func (s *SQLStore) boolArg(b bool) any {
@@ -201,23 +171,6 @@ func rawArg(v jsontext.Value) any {
 	return string(v)
 }
 
-// dbTime scans a TIMESTAMPTZ or a SQLite integer of microseconds.
-type dbTime struct{ t *time.Time }
-
-func (d dbTime) Scan(src any) error {
-	switch v := src.(type) {
-	case nil:
-		*d.t = time.Time{}
-	case time.Time:
-		*d.t = v.UTC()
-	case int64:
-		*d.t = time.UnixMicro(v).UTC()
-	default:
-		return fmt.Errorf("crew: cannot scan %T into a time", src)
-	}
-	return nil
-}
-
 // dbBytes scans JSON into a byte slice from bytes or text.
 type dbBytes struct{ b *[]byte }
 
@@ -244,7 +197,7 @@ func scanExecutor(row scanner) (executor, error) {
 	var caps []byte
 	var info []byte
 	err := row.Scan(&e.ID, &e.Generation, &e.Open, &e.Draining, dbBytes{&caps}, dbBytes{&info}, &e.Leaving,
-		dbTime{&e.Opened}, dbTime{&e.Seen}, dbTime{&e.Closed})
+		cask.ScanTime(&e.Opened), cask.ScanTime(&e.Seen), cask.ScanTime(&e.Closed))
 	if err != nil {
 		return e, err
 	}
@@ -267,7 +220,7 @@ func (s *SQLStore) lockExecutor(ctx context.Context, id string, exclusive bool) 
 			lock = " FOR UPDATE"
 		}
 	}
-	e, err := scanExecutor(s.q(ctx).QueryRowContext(ctx, s.rebind("SELECT "+execCols+" FROM "+s.exec+" WHERE id = ?"+lock), id))
+	e, err := scanExecutor(s.q(ctx).QueryRowContext(ctx, s.db.Dialect().Rebind("SELECT "+execCols+" FROM "+s.exec+" WHERE id = ?"+lock), id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return executor{}, false, nil
 	}
@@ -297,13 +250,13 @@ func (s *SQLStore) saveExecutor(ctx context.Context, e executor) error {
 		"leaving = excluded.leaving, opened_at = excluded.opened_at, seen_at = excluded.seen_at, "+
 		"closed_at = excluded.closed_at",
 		e.ID, e.Generation, s.boolArg(e.Open), s.boolArg(e.Draining), caps, rawArg(e.Info), e.Leaving,
-		s.timeArg(e.Opened), s.timeArg(e.Seen), s.timeArg(e.Closed))
+		s.db.Dialect().TimeArg(e.Opened), s.db.Dialect().TimeArg(e.Seen), s.db.Dialect().TimeArg(e.Closed))
 	return err
 }
 
 func (s *SQLStore) touch(ctx context.Context, id string, gen int64, seen time.Time) (bool, error) {
 	res, err := s.execSQL(ctx, "touch executor", "UPDATE "+s.exec+" SET seen_at = ? WHERE id = ? AND generation = ? AND open = ?",
-		s.timeArg(seen), id, gen, s.boolArg(true))
+		s.db.Dialect().TimeArg(seen), id, gen, s.boolArg(true))
 	if err != nil {
 		return false, err
 	}
@@ -315,7 +268,7 @@ func (s *SQLStore) touch(ctx context.Context, id string, gen int64, seen time.Ti
 }
 
 func (s *SQLStore) executors(ctx context.Context, after string, limit int) ([]executor, error) {
-	rows, err := s.q(ctx).QueryContext(ctx, s.rebind("SELECT "+execCols+" FROM "+s.exec+" WHERE id > ? ORDER BY id LIMIT ?"), after, limit)
+	rows, err := s.q(ctx).QueryContext(ctx, s.db.Dialect().Rebind("SELECT "+execCols+" FROM "+s.exec+" WHERE id > ? ORDER BY id LIMIT ?"), after, limit)
 	if err != nil {
 		return nil, errs.Wrap(err, "crew: list executors")
 	}
@@ -337,7 +290,7 @@ func (s *SQLStore) executors(ctx context.Context, after string, limit int) ([]ex
 const intCols = "command_id, kind, executor, delivery, reason, requested_at"
 
 func (s *SQLStore) interrupts(ctx context.Context, executor string) ([]interrupt, error) {
-	rows, err := s.q(ctx).QueryContext(ctx, s.rebind("SELECT "+intCols+" FROM "+s.intr+" WHERE executor = ? ORDER BY command_id"), executor)
+	rows, err := s.q(ctx).QueryContext(ctx, s.db.Dialect().Rebind("SELECT "+intCols+" FROM "+s.intr+" WHERE executor = ? ORDER BY command_id"), executor)
 	if err != nil {
 		return nil, errs.Wrap(err, "crew: list interrupts")
 	}
@@ -345,7 +298,7 @@ func (s *SQLStore) interrupts(ctx context.Context, executor string) ([]interrupt
 	var out []interrupt
 	for rows.Next() {
 		var i interrupt
-		if err := rows.Scan(&i.Command, &i.Kind, &i.Executor, &i.Delivery, &i.Reason, dbTime{&i.Requested}); err != nil {
+		if err := rows.Scan(&i.Command, &i.Kind, &i.Executor, &i.Delivery, &i.Reason, cask.ScanTime(&i.Requested)); err != nil {
 			return nil, errs.Wrap(err, "crew: list interrupts")
 		}
 		out = append(out, i)
@@ -360,7 +313,7 @@ func (s *SQLStore) putInterrupt(ctx context.Context, i interrupt) error {
 	_, err := s.execSQL(ctx, "save interrupt", "INSERT INTO "+s.intr+" ("+intCols+") VALUES (?, ?, ?, ?, ?, ?) "+
 		"ON CONFLICT (command_id) DO UPDATE SET kind = excluded.kind, executor = excluded.executor, "+
 		"delivery = excluded.delivery, reason = excluded.reason, requested_at = excluded.requested_at",
-		i.Command, i.Kind, i.Executor, i.Delivery, i.Reason, s.timeArg(i.Requested))
+		i.Command, i.Kind, i.Executor, i.Delivery, i.Reason, s.db.Dialect().TimeArg(i.Requested))
 	return err
 }
 

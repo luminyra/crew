@@ -401,26 +401,12 @@ func TestErrorMapping(t *testing.T) {
 }
 
 func TestSQLHelpers(t *testing.T) {
-	pg := &SQLStore{postgres: true}
-	if got := pg.rebind("a = ? AND b = ?"); got != "a = $1 AND b = $2" {
-		t.Fatal(got)
-	}
-	now := time.Now()
-	if pg.timeArg(time.Time{}) != nil || pg.timeArg(now) != now.UTC() || pg.boolArg(true) != true {
+	if (&SQLStore{postgres: true}).boolArg(true) != true {
 		t.Fatal("postgres args")
 	}
 	lite := &SQLStore{}
-	if lite.timeArg(now) != now.UnixMicro() || lite.boolArg(true) != 1 || lite.boolArg(false) != 0 {
+	if lite.boolArg(true) != 1 || lite.boolArg(false) != 0 {
 		t.Fatal("sqlite args")
-	}
-	var tm time.Time
-	for _, src := range []any{nil, now, int64(5)} {
-		if err := (dbTime{&tm}).Scan(src); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if (dbTime{&tm}).Scan("x") == nil {
-		t.Fatal("scan string time")
 	}
 	var b []byte
 	for _, src := range []any{nil, []byte("a"), "b"} {
