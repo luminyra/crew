@@ -264,6 +264,7 @@ func (h *Hub) Close(ctx context.Context, s Session, leaving string) error {
 			}
 		}
 		h.observeAfter(ctx, Event{Type: SessionClosed, Executor: s.Executor, Generation: s.Generation})
+		h.forgetCursors(s.Executor)
 		return nil
 	})
 }
@@ -474,6 +475,10 @@ func assignment(k *kind, p tide.Process[data]) Assignment {
 // lease, without counting an attempt. Each kind gives its oldest command
 // first, and the kinds take turns, so that one busy kind does not starve
 // the others. Commands past their start deadline are left to the sweeper.
+//
+// When the versions of a run of commands are not met, the claim stops after
+// tide's scan limit; the executor's next delivery continues after them, and
+// starts from the oldest again once it reaches the end of the queue.
 func (h *Hub) deliver(ctx context.Context, e executor, want int) ([]Assignment, error) {
 	names := make([]string, 0, len(e.Capabilities)) // non-nil: no capabilities admits unlabeled commands only
 	for _, c := range e.Capabilities {
@@ -493,8 +498,19 @@ func (h *Hub) deliver(ctx context.Context, e executor, want int) ([]Assignment, 
 	kinds := slices.Clone(h.order)
 	for len(out) < want && len(kinds) > 0 {
 		for i := 0; i < len(kinds) && len(out) < want; {
+			name := kinds[i].Name
+			claim.Filter.After = h.cursor(e.ID, name)
 			p, err := kinds[i].t.ClaimNextWith(ctx, claim)
+			if se, ok := errors.AsType[*tide.ScanError](err); ok {
+				h.setCursor(e.ID, name, se.After)
+				kinds = slices.Delete(kinds, i, i+1)
+				continue
+			}
 			if errors.Is(err, tide.ErrNoWork) {
+				if claim.Filter.After != "" {
+					h.setCursor(e.ID, name, "") // the end: look from the oldest again
+					continue
+				}
 				kinds = slices.Delete(kinds, i, i+1)
 				continue
 			}
@@ -690,8 +706,13 @@ func (h *Hub) Finish(ctx context.Context, s Session, r Ref, res Result) (duplica
 			} else {
 				event = evDeny
 			}
-			_, err := k.t.Fire(ctx, p.ID, event, c)
-			return fromTide(err, State(p.State), p.ID, r.Delivery)
+			q, err := k.t.Fire(ctx, p.ID, event, c)
+			if err != nil {
+				return fromTide(err, State(p.State), p.ID, r.Delivery)
+			}
+			h.observeAfter(ctx, Event{Type: CommandFinished, Executor: s.Executor, Generation: s.Generation, Kind: k.Name,
+				Command: p.ID, Delivery: r.Delivery, State: State(q.State)})
+			return nil
 		}
 		if k, p, err = h.locate(ctx, s, r); err != nil {
 			return err

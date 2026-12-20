@@ -1,6 +1,7 @@
 package crew
 
 import (
+	"cmp"
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
@@ -108,6 +109,44 @@ type Hub struct {
 
 	mu     sync.Mutex
 	signal chan struct{}
+
+	// cursors holds, per executor and kind, where the executor's next
+	// delivery claim continues after candidates its capabilities' versions
+	// did not meet, so that they do not starve the commands behind them.
+	cursorMu sync.Mutex
+	cursors  map[cursorKey]string
+}
+
+type cursorKey struct{ executor, kind string }
+
+// cursor returns where the executor's claims of kind continue.
+func (h *Hub) cursor(executor, kind string) string {
+	h.cursorMu.Lock()
+	defer h.cursorMu.Unlock()
+	return h.cursors[cursorKey{executor, kind}]
+}
+
+// setCursor sets where the executor's claims of kind continue; the empty
+// cursor starts from the oldest command.
+func (h *Hub) setCursor(executor, kind, after string) {
+	h.cursorMu.Lock()
+	defer h.cursorMu.Unlock()
+	if after == "" {
+		delete(h.cursors, cursorKey{executor, kind})
+		return
+	}
+	h.cursors[cursorKey{executor, kind}] = after
+}
+
+// forgetCursors drops the executor's cursors.
+func (h *Hub) forgetCursors(executor string) {
+	h.cursorMu.Lock()
+	defer h.cursorMu.Unlock()
+	for k := range h.cursors {
+		if k.executor == executor {
+			delete(h.cursors, k)
+		}
+	}
 }
 
 // New registers the command kinds on the engine and returns a hub.
@@ -129,16 +168,17 @@ func New(cfg Config) (*Hub, error) {
 	if cfg.MaxBatch < 0 {
 		return nil, invalid("negative MaxBatch")
 	}
-	defaults(&cfg.AckTimeout, 30*time.Second)
-	defaults(&cfg.LeaseTTL, time.Minute)
-	defaults(&cfg.HeartbeatTimeout, 45*time.Second)
-	defaults(&cfg.MaxPollWait, 25*time.Second)
-	defaults(&cfg.PollInterval, 2*time.Second)
-	defaults(&cfg.MaxBatch, 32)
+	cfg.AckTimeout = cmp.Or(cfg.AckTimeout, 30*time.Second)
+	cfg.LeaseTTL = cmp.Or(cfg.LeaseTTL, time.Minute)
+	cfg.HeartbeatTimeout = cmp.Or(cfg.HeartbeatTimeout, 45*time.Second)
+	cfg.MaxPollWait = cmp.Or(cfg.MaxPollWait, 25*time.Second)
+	cfg.PollInterval = cmp.Or(cfg.PollInterval, 2*time.Second)
+	cfg.MaxBatch = cmp.Or(cfg.MaxBatch, 32)
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	h := &Hub{cfg: cfg, store: cfg.Store, kinds: map[string]*kind{}, log: cfg.Logger, signal: make(chan struct{})}
+	h := &Hub{cfg: cfg, store: cfg.Store, kinds: map[string]*kind{}, log: cfg.Logger, signal: make(chan struct{}),
+		cursors: map[cursorKey]string{}}
 	if h.log == nil {
 		h.log = slog.Default()
 	}
@@ -163,13 +203,6 @@ func New(cfg Config) (*Hub, error) {
 		h.order = append(h.order, kk)
 	}
 	return h, nil
-}
-
-func defaults[T comparable](v *T, d T) {
-	var zero T
-	if *v == zero {
-		*v = d
-	}
 }
 
 func (h *Hub) now() time.Time { return h.cfg.Now().UTC().Truncate(time.Microsecond) }

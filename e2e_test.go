@@ -227,7 +227,6 @@ func TestWorkerInterrupt(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("handler was not interrupted")
 		}
-		time.Sleep(200 * time.Millisecond)
 		got := s.waitState(t, c, crew.Canceled)
 		if got.Reason != "user pressed stop" {
 			t.Fatalf("command %+v", got)
@@ -309,17 +308,26 @@ func TestWorkerDrainsOnStop(t *testing.T) {
 	modes(t, func(t *testing.T, webSocket bool) {
 		s := newServer(t)
 		started := make(chan struct{}, 1)
+		release := make(chan struct{})
 		stop := s.worker(t, &crew.Worker{WebSocket: webSocket, DrainTimeout: 5 * time.Second,
 			Handler: func(ctx context.Context, job *crew.Job) (any, error) {
 				started <- struct{}{}
-				time.Sleep(300 * time.Millisecond)
+				<-release
 				return "finished", nil
 			}})
 		ctx := t.Context()
 		c, _ := s.hub.Enqueue(ctx, crew.Enqueue{Kind: "slow"})
 		<-started
 		other, _ := s.hub.Enqueue(ctx, crew.Enqueue{Kind: "slow"})
-		if err := stop(); err != nil {
+		stopped := make(chan error, 1)
+		go func() { stopped <- stop() }()
+		// The command finishes only once the worker is draining.
+		eventually(t, "draining", func() bool {
+			e, err := s.hub.Executor(ctx, "e1")
+			return err == nil && e.Draining
+		})
+		close(release)
+		if err := <-stopped; err != nil {
 			t.Fatal(err)
 		}
 		got, _ := s.hub.Get(ctx, "slow", c.ID)
@@ -352,6 +360,37 @@ func TestWorkerAbandonsAfterDrainTimeout(t *testing.T) {
 		t.Fatalf("command %+v", got)
 	}
 	s.waitState(t, c, crew.Queued)
+}
+
+func TestWorkerStopsWithStuckHandler(t *testing.T) {
+	s := newServer(t)
+	started := make(chan struct{}, 1)
+	stuck := make(chan struct{})
+	t.Cleanup(func() { close(stuck) })
+	stop := s.worker(t, &crew.Worker{DrainTimeout: 50 * time.Millisecond,
+		Handler: func(ctx context.Context, job *crew.Job) (any, error) {
+			started <- struct{}{}
+			<-stuck // ignores ctx
+			return nil, nil
+		}})
+	c, _ := s.hub.Enqueue(t.Context(), crew.Enqueue{Kind: "echo", Payload: echo{}})
+	<-started
+	done := make(chan error, 1)
+	go func() { done <- stop() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return with a handler that ignores its context")
+	}
+	if ex, err := s.hub.Executor(t.Context(), "e1"); err != nil || ex.Open || ex.Leaving != "stop" {
+		t.Fatalf("session not closed: %+v, %v", ex, err)
+	}
+	if got, _ := s.hub.Get(t.Context(), "echo", c.ID); got.State != crew.Running {
+		t.Fatalf("command %+v", got)
+	}
 }
 
 func TestWorkerFatalErrors(t *testing.T) {

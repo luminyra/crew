@@ -599,3 +599,60 @@ var fastRetry = resilRetry()
 func resilRetry() resil.Retry {
 	return resil.Retry{Delay: 5 * time.Millisecond, MaxDelay: 20 * time.Millisecond}
 }
+
+func TestLateResultObserved(t *testing.T) {
+	ctx := t.Context()
+	var mu sync.Mutex
+	var finished []Event
+	h, engine, clock := newTestHub(t, NewMemoryStore(), func(_ context.Context, e Event) {
+		if e.Type == CommandFinished {
+			mu.Lock()
+			finished = append(finished, e)
+			mu.Unlock()
+		}
+	})
+	c, err := h.Enqueue(ctx, Enqueue{Kind: "shell"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, _ := h.Open(ctx, "e1", Open{})
+	b, err := h.Poll(ctx, o.Session, 1, 0)
+	if err != nil || len(b.Commands) != 1 {
+		t.Fatalf("poll %+v, %v", b, err)
+	}
+	r := Ref{Kind: "shell", ID: c.ID, Delivery: b.Commands[0].Delivery}
+	if _, err := h.Ack(ctx, o.Session, r); err != nil {
+		t.Fatal(err)
+	}
+	clock.advance(2 * time.Minute)
+	if _, err := engine.Sweep(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := h.Get(ctx, "shell", c.ID); got.State != Unknown {
+		t.Fatalf("state %s", got.State)
+	}
+	o, _ = h.Open(ctx, "e1", Open{})
+	if _, err := h.Finish(ctx, o.Session, r, Result{ID: "late", State: Succeeded}); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(finished) != 1 || finished[0].Command != c.ID || finished[0].State != Succeeded {
+		t.Fatalf("finished events %+v", finished)
+	}
+}
+
+// TestCodeStatus checks that errors arriving over a WebSocket carry the
+// status the HTTP API would have answered.
+func TestCodeStatus(t *testing.T) {
+	for _, err := range []error{ErrStaleSession, ErrStaleDelivery, ErrFinished, ErrNotFound, ErrInvalid,
+		ErrUnauthenticated, errors.New("boom")} {
+		status, body := wireErr(err)
+		if got := codeStatus(body.Code); got != status {
+			t.Errorf("%s: status %d, want %d", body.Code, got, status)
+		}
+		if re, ok := errors.AsType[*remoteError](errFromWire(codeStatus(body.Code), body)); !ok || re.HTTPStatus() != status {
+			t.Errorf("%s: remote error %v", body.Code, re)
+		}
+	}
+}

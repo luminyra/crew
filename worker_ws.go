@@ -211,12 +211,15 @@ func (l *wsLink) call(ctx context.Context, op string, in, out any) error {
 	l.pending[ref] = ch
 	l.mu.Unlock()
 	if err := l.send(wsIn{Op: op, Ref: ref, Body: body}); err != nil {
+		l.mu.Lock()
+		delete(l.pending, ref)
+		l.mu.Unlock()
 		return err
 	}
 	select {
 	case m := <-ch:
 		if m.Error != nil {
-			return errFromWire(http.StatusConflict, *m.Error)
+			return errFromWire(codeStatus(m.Error.Code), *m.Error)
 		}
 		if out != nil && len(m.Body) != 0 {
 			return json.Unmarshal(m.Body, out)

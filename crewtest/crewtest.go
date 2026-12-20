@@ -221,6 +221,7 @@ func Run(t *testing.T, h Harness) {
 		"ExpiryKept":           expiryKept,
 		"LateAck":              lateAck,
 		"KindsTakeTurns":       kindsTakeTurns,
+		"UnmetVersionsSkipped": unmetVersionsSkipped,
 	}
 	for name, fn := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -673,6 +674,44 @@ func capabilityRouting(t *testing.T, f *Fixture) {
 	if err != nil || len(page.Items) != 1 || page.Next == "" {
 		t.Fatalf("list %+v %v", page, err)
 	}
+}
+
+// unmetVersionsSkipped checks that more queued commands than one claim
+// scans, all needing a newer version, do not starve the commands behind
+// them.
+func unmetVersionsSkipped(t *testing.T, f *Fixture) {
+	ctx := t.Context()
+	newer := []crew.Requirement{{Name: "browser", MinVersion: "2.0"}}
+	for range 120 {
+		f.Enqueue(crew.Enqueue{Kind: "fetch", Requires: newer})
+	}
+	o, err := f.Hub.Open(ctx, "e1", crew.Open{Capabilities: []crew.Capability{{Name: "browser", Version: "1.9"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := o.Session
+	pollFor := func(id string) {
+		t.Helper()
+		for range 3 {
+			b := f.Poll(s, 10)
+			if len(b.Commands) == 1 && b.Commands[0].ID == id {
+				if _, err := f.Hub.Ack(ctx, s, ref(b.Commands[0])); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if len(b.Commands) != 0 {
+				t.Fatalf("got %+v", b.Commands)
+			}
+		}
+		t.Fatalf("command %s never delivered", id)
+	}
+	pollFor(f.Enqueue(crew.Enqueue{Kind: "fetch", Requires: []crew.Requirement{{Name: "browser"}}}).ID)
+	if b := f.Poll(s, 10); len(b.Commands) != 0 {
+		t.Fatalf("got %+v", b.Commands)
+	}
+	// After reaching the end of the queue, a new command is found too.
+	pollFor(f.Enqueue(crew.Enqueue{Kind: "fetch"}).ID)
 }
 
 func restart(t *testing.T, f *Fixture) {

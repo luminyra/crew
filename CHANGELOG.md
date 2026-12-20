@@ -6,6 +6,22 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-20
+
+Released as `v0.3.2`.
+
+### Fixed
+
+- `Worker.Run` no longer hangs when a handler ignores its context: after `DrainTimeout` it cancels the jobs and waits at most `DrainTimeout` again (capped at 5 seconds) for handlers to return, then closes the session and returns. A fatal error waits the same bounded time.
+- Delivery no longer starves commands behind more than 100 queued commands whose version requirements an executor does not meet: the hub keeps a per-executor cursor (tide v0.4.0 `Filter.After` and `ScanError`) and continues after them on the next poll.
+- A late result that settles an `Unknown` command now emits `CommandFinished` to `Config.Observe`.
+- Over a WebSocket, the Go worker drops the pending reply of a request it failed to send, and hub errors carry the HTTP status the long-poll API would have answered (404, 400, 401 or 500) instead of always 409.
+
+### Changed
+
+- Requires tide v0.4.0.
+- Result IDs use `crypto/rand.Text`; defaults use `cmp.Or`.
+
 ## [0.3.1] - 2026-12-18
 
 Released as `v0.3.1`.

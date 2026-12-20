@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"encoding/hex"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
@@ -114,7 +113,10 @@ type Worker struct {
 	// and doubles up to 30 seconds.
 	Backoff resil.Retry
 	// DrainTimeout is how long Run waits for running commands after its
-	// context is canceled, before it abandons them. Zero means 30 seconds.
+	// context is canceled, before it abandons them: it then cancels their
+	// contexts and waits up to DrainTimeout again, at most 5 seconds, for
+	// the handlers to return. Run returns even if a handler ignores its
+	// context. Zero means 30 seconds.
 	DrainTimeout time.Duration
 	// Logger receives connection failures. Nil uses slog.Default().
 	Logger *slog.Logger
@@ -148,20 +150,21 @@ func (w *Worker) Run(ctx context.Context) error {
 	defer stopLife()
 	r.jobsCtx, r.stopJobs = context.WithCancelCause(context.WithoutCancel(ctx))
 	defer r.stopJobs(nil)
+	timeout := w.DrainTimeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	grace := min(timeout, 5*time.Second)
 	errc := make(chan error, 1)
 	go func() { errc <- r.loop(life) }()
 	select {
 	case err := <-errc:
 		r.stopJobs(ErrInterrupted)
-		r.wg.Wait()
+		r.awaitJobs(grace)
 		return err
 	case <-ctx.Done():
 	}
 	r.drain(life)
-	timeout := w.DrainTimeout
-	if timeout <= 0 {
-		timeout = 30 * time.Second
-	}
 	t := time.NewTimer(timeout)
 	defer t.Stop()
 	for {
@@ -186,7 +189,7 @@ func (w *Worker) Run(ctx context.Context) error {
 	r.stopJobs(ErrInterrupted)
 	stopLife()
 	err := <-errc
-	r.wg.Wait()
+	r.awaitJobs(grace)
 	closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	r.closeSession(closeCtx, "stop")
@@ -194,6 +197,24 @@ func (w *Worker) Run(ctx context.Context) error {
 		return err
 	}
 	return nil
+}
+
+// awaitJobs waits up to grace for the handlers, whose contexts are
+// canceled, to return. A handler that ignores its context is left running
+// so that Run can still close the session; its result is dropped.
+func (r *run) awaitJobs(grace time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		r.wg.Wait()
+		close(done)
+	}()
+	t := time.NewTimer(grace)
+	defer t.Stop()
+	select {
+	case <-done:
+	case <-t.C:
+		r.log.Warn("crew: handlers still running after their context was canceled", slog.Duration("waited", grace))
+	}
 }
 
 // run is the state of one Worker.Run.
@@ -498,11 +519,7 @@ func errorOf(err error) *Error {
 	return &Error{Code: code, Message: err.Error()}
 }
 
-func newResultID() string {
-	b := make([]byte, 16)
-	_, _ = rand.Read(b)
-	return hex.EncodeToString(b)
-}
+func newResultID() string { return rand.Text() }
 
 // link is a connection to the hub for one session.
 type link interface {

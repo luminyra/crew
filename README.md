@@ -286,6 +286,12 @@ several commands, the kinds take turns in `Config.Kinds` order, one
 command each, until the poll is full or no kind has more for the
 executor. So a backlog of one kind does not hold back the others, but
 commands of different kinds are not delivered in strict enqueue order.
+Versions are compared after the database query, over at most 100 queued
+commands per claim. When that many in a row need versions the executor
+lacks, the hub remembers where it stopped for that executor and kind, and
+its next poll continues after them, starting from the oldest again once it
+reaches the end. A long run of such commands delays the ones behind it by
+a poll or a few, but never starves them.
 
 ### Cancel a command
 
@@ -608,7 +614,9 @@ sends:
 - when `Run`'s context ends, it drains, waits up to `DrainTimeout` for
   running jobs and their results, and closes the session with `leaving:
   "stop"`. Jobs still running then are abandoned: their context is
-  canceled, no result is sent, and the hub's lease policy applies.
+  canceled, no result is sent, and the hub's lease policy applies. `Run`
+  waits up to `DrainTimeout` again, at most 5 seconds, for those handlers
+  to return, and then returns even if one ignores its context.
 
 `job.Progress(ctx, v)` reports progress; `job.Decode(&v)` decodes the
 payload. A handler panic fails the command with code `panic`.

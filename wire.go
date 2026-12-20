@@ -127,6 +127,22 @@ func wireErr(err error) (int, wireError) {
 	return http.StatusInternalServerError, wireError{Code: CodeInternal, Message: "internal error"}
 }
 
+// codeStatus returns the HTTP status that goes with a wire error code, for
+// errors that arrive over a WebSocket without one.
+func codeStatus(code string) int {
+	switch code {
+	case CodeStaleSession, CodeStaleDelivery, CodeFinished:
+		return http.StatusConflict
+	case CodeNotFound:
+		return http.StatusNotFound
+	case CodeInvalid:
+		return http.StatusBadRequest
+	case CodeUnauthenticated:
+		return http.StatusUnauthorized
+	}
+	return http.StatusInternalServerError
+}
+
 // errFromWire turns a wire error back into crew's errors, for the Worker.
 func errFromWire(status int, e wireError) error {
 	var base error
