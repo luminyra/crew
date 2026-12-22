@@ -35,7 +35,8 @@ type SQLStore struct {
 	index    string
 }
 
-// NewSQLStore returns a store on db. Apply [SQLStore.Schema] before use.
+// NewSQLStore returns a store on db. Create its tables with
+// [SQLStore.CreateTables], or add [SQLStore.Schema] to your migrations.
 func NewSQLStore(db *cask.DB, cfg SQLConfig) (*SQLStore, error) {
 	if db == nil {
 		return nil, invalid("nil cask DB")
@@ -59,7 +60,7 @@ func NewSQLStore(db *cask.DB, cfg SQLConfig) (*SQLStore, error) {
 
 // Schema returns the statements that create crew's tables and indexes, if
 // they do not exist, one per element. Put them in a migration, next to tide's
-// and the outbox's.
+// and the outbox's, or run [SQLStore.CreateTables].
 func (s *SQLStore) Schema() []string {
 	bigint, json, ts, boolean := "BIGINT", "JSONB", "TIMESTAMPTZ", "BOOLEAN"
 	if !s.postgres {
@@ -89,6 +90,18 @@ func (s *SQLStore) Schema() []string {
 )`,
 		`CREATE INDEX IF NOT EXISTS ` + i + `interrupt_executor ON ` + s.intr + ` (executor, command_id)`,
 	}
+}
+
+// CreateTables runs the statements of [SQLStore.Schema], in the transaction
+// in ctx if there is one. Prefer a migration in production: processes that
+// create the tables at the same moment can fail on PostgreSQL.
+func (s *SQLStore) CreateTables(ctx context.Context) error {
+	for _, stmt := range s.Schema() {
+		if _, err := s.db.Exec(ctx, stmt); err != nil {
+			return errs.Wrap(err, "crew: create tables")
+		}
+	}
+	return nil
 }
 
 func (s *SQLStore) tx(ctx context.Context, fn func(context.Context) error) error {

@@ -5,6 +5,7 @@ package integration
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -64,10 +65,8 @@ func BenchmarkSQL(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		for _, stmt := range append(ts.Schema(), cs.Schema()...) {
-			if _, err := db.Exec(ctx, stmt); err != nil {
-				b.Fatal(err)
-			}
+		if err := errors.Join(ts.CreateTables(ctx), cs.CreateTables(ctx)); err != nil {
+			b.Fatal(err)
 		}
 		engine, err := tide.New(ts, tide.Config{})
 		if err != nil {

@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"path/filepath"
@@ -58,6 +59,20 @@ func TestSQLiteInvalid(t *testing.T) {
 	}
 	if _, err := crew.NewSQLStore(f.db, crew.SQLConfig{Prefix: "main.jobs_"}); err != nil {
 		t.Fatal(err)
+	}
+	// The tables join the caller's transaction.
+	other, err := crew.NewSQLStore(f.db, crew.SQLConfig{Prefix: "other_"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rollback := errors.New("roll back")
+	if err := f.db.Tx(t.Context(), func(ctx context.Context) error {
+		return errors.Join(other.CreateTables(ctx), rollback)
+	}); !errors.Is(err, rollback) {
+		t.Fatal(err)
+	}
+	if n, err := f.db.Get[int](t.Context(), "SELECT count(*) FROM sqlite_master WHERE name LIKE 'other_%'"); err != nil || n != 0 {
+		t.Fatalf("%d tables outlive the transaction, %v", n, err)
 	}
 	my, _ := cask.New(f.pool, cask.Config{Dialect: cask.MySQL(nil)})
 	if _, err := crew.NewSQLStore(my, crew.SQLConfig{}); !errors.Is(err, crew.ErrInvalid) {

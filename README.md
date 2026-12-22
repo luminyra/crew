@@ -115,8 +115,9 @@ sched.Add(engine.SweepJob(2 * time.Second)) // ack timeouts, lease expiries, exp
 mux.Handle("/crew/", http.StripPrefix("/crew", hub.Handler(crew.HandlerConfig{})))
 ```
 
-Apply `processes.Schema()`, `store.Schema()` and `box.Schema()` once, in a
-migration or at startup.
+Add `processes.Schema()`, `store.Schema()` and `box.Schema()` to your
+migrations. Where there are none, `processes.CreateTables(ctx)` and
+`store.CreateTables(ctx)` run theirs.
 
 The application enqueues commands, usually in the transaction that
 records why:
@@ -687,7 +688,7 @@ handlers apply. crew does not import OpenTelemetry.
 
 | Task | API |
 | --- | --- |
-| Set up | `New`, `Config`, `Kind`, `Requirement`, `NewSQLStore`, `SQLConfig`, `SQLStore.Schema`, `NewMemoryStore` |
+| Set up | `New`, `Config`, `Kind`, `Requirement`, `NewSQLStore`, `SQLConfig`, `SQLStore.Schema`, `SQLStore.CreateTables`, `NewMemoryStore` |
 | Send and track commands | `Hub.Enqueue`, `Enqueue`, `Hub.Get`, `Hub.ByKey`, `Hub.List`, `Query`, `Page`, `Command`, `State` |
 | Control | `Hub.Cancel`, `Hub.Resolve`, `Resolution`, `Hub.Drain` |
 | Executors | `Hub.Executor`, `Hub.Executors`, `Executor`, `Capability`, `CompareVersions` |

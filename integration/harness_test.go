@@ -3,6 +3,7 @@ package integration
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"sync"
 	"testing"
 
@@ -81,13 +82,12 @@ func (d database) fixture(t *testing.T, fresh bool) *fixture {
 	if d.postgres {
 		seq = "seq BIGSERIAL PRIMARY KEY"
 	}
-	stmts := append(f.ts.Schema(), f.cs.Schema()...)
-	stmts = append(stmts, "CREATE TABLE IF NOT EXISTS staged ("+seq+", topic TEXT NOT NULL, msg_key TEXT NOT NULL)")
-	for range 2 { // the schema can be applied again
-		for _, stmt := range stmts {
-			if _, err := pool.ExecContext(ctx, stmt); err != nil {
-				t.Fatal(stmt, err)
-			}
+	if _, err := pool.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS staged ("+seq+", topic TEXT NOT NULL, msg_key TEXT NOT NULL)"); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // the tables can be created again
+		if err := errors.Join(f.ts.CreateTables(ctx), f.cs.CreateTables(ctx)); err != nil {
+			t.Fatal(err)
 		}
 	}
 	return f
