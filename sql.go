@@ -114,29 +114,15 @@ func (s *SQLStore) Schema() []string {
 }
 
 func (s *SQLStore) tx(ctx context.Context, fn func(context.Context) error) error {
-	if s.db.TxOf(ctx) != nil {
-		return fn(ctx)
-	}
 	return s.db.Tx(ctx, fn)
 }
 
 func (s *SQLStore) afterCommit(ctx context.Context, fn func()) {
-	if s.db.TxOf(ctx) == nil {
-		fn()
-		return
-	}
 	s.db.AfterCommit(ctx, func(context.Context) { fn() })
 }
 
-func (s *SQLStore) q(ctx context.Context) cask.Querier {
-	if tx := s.db.TxOf(ctx); tx != nil {
-		return tx
-	}
-	return s.db.Pool()
-}
-
 func (s *SQLStore) execSQL(ctx context.Context, op, query string, args ...any) (sql.Result, error) {
-	res, err := s.q(ctx).ExecContext(ctx, s.db.Dialect().Rebind(query), args...)
+	res, err := s.db.Conn(ctx).ExecContext(ctx, s.db.Dialect().Rebind(query), args...)
 	if err != nil {
 		return nil, errs.Wrap(err, "crew: "+op)
 	}
@@ -220,7 +206,7 @@ func (s *SQLStore) lockExecutor(ctx context.Context, id string, exclusive bool) 
 			lock = " FOR UPDATE"
 		}
 	}
-	e, err := scanExecutor(s.q(ctx).QueryRowContext(ctx, s.db.Dialect().Rebind("SELECT "+execCols+" FROM "+s.exec+" WHERE id = ?"+lock), id))
+	e, err := scanExecutor(s.db.Conn(ctx).QueryRowContext(ctx, s.db.Dialect().Rebind("SELECT "+execCols+" FROM "+s.exec+" WHERE id = ?"+lock), id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return executor{}, false, nil
 	}
@@ -268,7 +254,7 @@ func (s *SQLStore) touch(ctx context.Context, id string, gen int64, seen time.Ti
 }
 
 func (s *SQLStore) executors(ctx context.Context, after string, limit int) ([]executor, error) {
-	rows, err := s.q(ctx).QueryContext(ctx, s.db.Dialect().Rebind("SELECT "+execCols+" FROM "+s.exec+" WHERE id > ? ORDER BY id LIMIT ?"), after, limit)
+	rows, err := s.db.Conn(ctx).QueryContext(ctx, s.db.Dialect().Rebind("SELECT "+execCols+" FROM "+s.exec+" WHERE id > ? ORDER BY id LIMIT ?"), after, limit)
 	if err != nil {
 		return nil, errs.Wrap(err, "crew: list executors")
 	}
@@ -290,7 +276,7 @@ func (s *SQLStore) executors(ctx context.Context, after string, limit int) ([]ex
 const intCols = "command_id, kind, executor, delivery, reason, requested_at"
 
 func (s *SQLStore) interrupts(ctx context.Context, executor string) ([]interrupt, error) {
-	rows, err := s.q(ctx).QueryContext(ctx, s.db.Dialect().Rebind("SELECT "+intCols+" FROM "+s.intr+" WHERE executor = ? ORDER BY command_id"), executor)
+	rows, err := s.db.Conn(ctx).QueryContext(ctx, s.db.Dialect().Rebind("SELECT "+intCols+" FROM "+s.intr+" WHERE executor = ? ORDER BY command_id"), executor)
 	if err != nil {
 		return nil, errs.Wrap(err, "crew: list interrupts")
 	}
