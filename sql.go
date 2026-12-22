@@ -6,7 +6,6 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
-	"fmt"
 	"strings"
 	"time"
 
@@ -157,45 +156,21 @@ func rawArg(v jsontext.Value) any {
 	return string(v)
 }
 
-// dbBytes scans JSON into a byte slice from bytes or text.
-type dbBytes struct{ b *[]byte }
-
-func (d dbBytes) Scan(src any) error {
-	switch v := src.(type) {
-	case nil:
-		*d.b = nil
-	case []byte:
-		*d.b = append([]byte(nil), v...)
-	case string:
-		*d.b = []byte(v)
-	default:
-		return fmt.Errorf("crew: cannot scan %T into JSON", src)
-	}
-	return nil
-}
-
 const execCols = "id, generation, open, draining, capabilities, info, leaving, opened_at, seen_at, closed_at"
 
-type scanner interface{ Scan(dest ...any) error }
+type executorRow struct {
+	ID                         string
+	Generation                 int64
+	Open, Draining             bool
+	Capabilities               cask.JSON[[]Capability]
+	Info                       []byte
+	Leaving                    string
+	OpenedAt, SeenAt, ClosedAt cask.Time
+}
 
-func scanExecutor(row scanner) (executor, error) {
-	var e executor
-	var caps []byte
-	var info []byte
-	err := row.Scan(&e.ID, &e.Generation, &e.Open, &e.Draining, dbBytes{&caps}, dbBytes{&info}, &e.Leaving,
-		cask.ScanTime(&e.Opened), cask.ScanTime(&e.Seen), cask.ScanTime(&e.Closed))
-	if err != nil {
-		return e, err
-	}
-	if len(caps) != 0 {
-		if err := json.Unmarshal(caps, &e.Capabilities); err != nil {
-			return e, invalid("decode capabilities of %s: %v", e.ID, err)
-		}
-	}
-	if len(info) != 0 {
-		e.Info = jsontext.Value(info)
-	}
-	return e, nil
+func (r executorRow) executor() executor {
+	return executor{ID: r.ID, Generation: r.Generation, Open: r.Open, Draining: r.Draining, Capabilities: r.Capabilities.V,
+		Info: r.Info, Leaving: r.Leaving, Opened: r.OpenedAt.Time, Seen: r.SeenAt.Time, Closed: r.ClosedAt.Time}
 }
 
 func (s *SQLStore) lockExecutor(ctx context.Context, id string, exclusive bool) (executor, bool, error) {
@@ -206,14 +181,14 @@ func (s *SQLStore) lockExecutor(ctx context.Context, id string, exclusive bool) 
 			lock = " FOR UPDATE"
 		}
 	}
-	e, err := scanExecutor(s.db.Conn(ctx).QueryRowContext(ctx, s.db.Dialect().Rebind("SELECT "+execCols+" FROM "+s.exec+" WHERE id = ?"+lock), id))
-	if errors.Is(err, sql.ErrNoRows) {
+	r, err := s.db.Get[executorRow](ctx, "SELECT "+execCols+" FROM "+s.exec+" WHERE id = @id"+lock, cask.Args{"id": id})
+	if errors.Is(err, cask.ErrNotFound) {
 		return executor{}, false, nil
 	}
 	if err != nil {
 		return executor{}, false, errs.Wrap(err, "crew: read executor")
 	}
-	return e, true, nil
+	return r.executor(), true, nil
 }
 
 func (s *SQLStore) reserve(ctx context.Context, id string) error {
@@ -254,43 +229,36 @@ func (s *SQLStore) touch(ctx context.Context, id string, gen int64, seen time.Ti
 }
 
 func (s *SQLStore) executors(ctx context.Context, after string, limit int) ([]executor, error) {
-	rows, err := s.db.Conn(ctx).QueryContext(ctx, s.db.Dialect().Rebind("SELECT "+execCols+" FROM "+s.exec+" WHERE id > ? ORDER BY id LIMIT ?"), after, limit)
+	rows, err := s.db.List[executorRow](ctx, "SELECT "+execCols+" FROM "+s.exec+" WHERE id > @after ORDER BY id LIMIT @limit",
+		cask.Args{"after": after, "limit": limit})
 	if err != nil {
 		return nil, errs.Wrap(err, "crew: list executors")
 	}
-	defer rows.Close()
-	var out []executor
-	for rows.Next() {
-		e, err := scanExecutor(rows)
-		if err != nil {
-			return nil, errs.Wrap(err, "crew: list executors")
-		}
-		out = append(out, e)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, errs.Wrap(err, "crew: list executors")
+	out := make([]executor, len(rows))
+	for i, r := range rows {
+		out[i] = r.executor()
 	}
 	return out, nil
 }
 
 const intCols = "command_id, kind, executor, delivery, reason, requested_at"
 
+type interruptRow struct {
+	CommandID, Kind, Executor string
+	Delivery                  int64
+	Reason                    string
+	RequestedAt               cask.Time
+}
+
 func (s *SQLStore) interrupts(ctx context.Context, executor string) ([]interrupt, error) {
-	rows, err := s.db.Conn(ctx).QueryContext(ctx, s.db.Dialect().Rebind("SELECT "+intCols+" FROM "+s.intr+" WHERE executor = ? ORDER BY command_id"), executor)
+	rows, err := s.db.List[interruptRow](ctx, "SELECT "+intCols+" FROM "+s.intr+" WHERE executor = @executor ORDER BY command_id",
+		cask.Args{"executor": executor})
 	if err != nil {
 		return nil, errs.Wrap(err, "crew: list interrupts")
 	}
-	defer rows.Close()
-	var out []interrupt
-	for rows.Next() {
-		var i interrupt
-		if err := rows.Scan(&i.Command, &i.Kind, &i.Executor, &i.Delivery, &i.Reason, cask.ScanTime(&i.Requested)); err != nil {
-			return nil, errs.Wrap(err, "crew: list interrupts")
-		}
-		out = append(out, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, errs.Wrap(err, "crew: list interrupts")
+	out := make([]interrupt, len(rows))
+	for i, r := range rows {
+		out[i] = interrupt{r.CommandID, r.Kind, r.Executor, r.Delivery, r.Reason, r.RequestedAt.Time}
 	}
 	return out, nil
 }

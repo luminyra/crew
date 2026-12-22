@@ -8,6 +8,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- `SQLStore` reads rows with cask's `Get` and `List`, so cask's hooks, such as the tracing of obs/otelcask, see the statements, and reads outside a transaction follow `cask.DB.OnReplica`. A row whose capabilities do not decode is an internal error instead of `ErrInvalid`.
+- Requires the cask release after v0.7.0, for `cask.Time`.
 - A command for one executor, its cancellation, a new session and a drain wake only the waiting polls of that executor, instead of every poll and WebSocket on the hub. With 50 executors waiting, a command for one costs 12 statements instead of 355, and opening a session 14 instead of 155. A command for anyone still wakes them all.
 - `Close` ends the waiting polls of the session at once, instead of at the next `PollInterval`.
 - Requires resil v0.7.2, whose `Retry.Wait` paces the worker's reconnects.

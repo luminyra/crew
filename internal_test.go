@@ -408,15 +408,6 @@ func TestSQLHelpers(t *testing.T) {
 	if lite.boolArg(true) != 1 || lite.boolArg(false) != 0 {
 		t.Fatal("sqlite args")
 	}
-	var b []byte
-	for _, src := range []any{nil, []byte("a"), "b"} {
-		if err := (dbBytes{&b}).Scan(src); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if (dbBytes{&b}).Scan(1) == nil {
-		t.Fatal("scan int bytes")
-	}
 	if _, err := jsonArg(func() {}); !errors.Is(err, ErrInvalid) {
 		t.Fatal(err)
 	}
