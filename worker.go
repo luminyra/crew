@@ -251,17 +251,6 @@ func (r *run) current() (link, <-chan struct{}) {
 	return r.link, r.changed
 }
 
-func (r *run) backoff(ctx context.Context, attempt int) bool {
-	t := time.NewTimer(r.w.Backoff.Backoff(attempt))
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-t.C:
-		return true
-	}
-}
-
 // loop keeps a session open until ctx ends.
 func (r *run) loop(ctx context.Context) error {
 	attempt := 0
@@ -279,7 +268,7 @@ func (r *run) loop(ctx context.Context) error {
 		attempt++
 		r.log.WarnContext(ctx, "crew: session ended, reconnecting", slog.String("executor", r.w.ExecutorHint),
 			slog.Any("error", err), slog.Int("attempt", attempt))
-		if !r.backoff(ctx, attempt) {
+		if !r.w.Backoff.Wait(ctx, attempt) {
 			return nil
 		}
 	}
@@ -458,7 +447,7 @@ func (r *run) execute(ctx context.Context, cancel context.CancelCauseFunc, job *
 				return
 			}
 		default:
-			if !r.backoff(r.jobsCtx, attempt) {
+			if !r.w.Backoff.Wait(r.jobsCtx, attempt) {
 				return
 			}
 		}

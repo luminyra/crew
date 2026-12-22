@@ -6,7 +6,7 @@ require (
 	github.com/luminyra/cask v0.6.0
 	github.com/luminyra/dove v0.5.0
 	github.com/luminyra/errs v0.2.0
-	github.com/luminyra/resil v0.6.1
+	github.com/luminyra/resil v0.7.2
 	github.com/luminyra/seal v0.8.0
 	github.com/luminyra/tide v0.4.0
 	github.com/luminyra/trans/ws v0.5.0
