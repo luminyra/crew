@@ -113,16 +113,22 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.MarshalWrite(w, v)
 }
 
-func (hd *handler) decode(r *http.Request, v any) error {
+// readBody reads a request body of at most MaxBodyBytes.
+func (hd *handler) readBody(r *http.Request) ([]byte, error) {
 	body, err := io.ReadAll(io.LimitReader(r.Body, hd.cfg.MaxBodyBytes+1))
 	if err != nil {
-		return invalid("read body: %v", err)
+		return nil, invalid("read body: %v", err)
 	}
 	if int64(len(body)) > hd.cfg.MaxBodyBytes {
-		return invalid("body larger than %d bytes", hd.cfg.MaxBodyBytes)
+		return nil, invalid("body larger than %d bytes", hd.cfg.MaxBodyBytes)
 	}
+	return body, nil
+}
+
+// decode reads a JSON body into v; an empty body leaves v as it is.
+func decode(body []byte, v any) error {
 	if len(body) == 0 {
-		body = []byte("{}")
+		return nil
 	}
 	if err := json.Unmarshal(body, v); err != nil {
 		return invalid("decode body: %v", err)
@@ -136,8 +142,13 @@ func (hd *handler) open(w http.ResponseWriter, r *http.Request) {
 		hd.fail(w, r, err)
 		return
 	}
+	body, err := hd.readBody(r)
+	if err != nil {
+		hd.fail(w, r, err)
+		return
+	}
 	var in wireOpen
-	if err := hd.decode(r, &in); err != nil {
+	if err := decode(body, &in); err != nil {
 		hd.fail(w, r, err)
 		return
 	}
@@ -172,9 +183,9 @@ func (hd *handler) call(w http.ResponseWriter, r *http.Request, op string) {
 		hd.fail(w, r, err)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, hd.cfg.MaxBodyBytes+1))
-	if err != nil || int64(len(body)) > hd.cfg.MaxBodyBytes {
-		hd.fail(w, r, invalid("body unreadable or larger than %d bytes", hd.cfg.MaxBodyBytes))
+	body, err := hd.readBody(r)
+	if err != nil {
+		hd.fail(w, r, err)
 		return
 	}
 	out, err := hd.do(r.Context(), s, op, body)
@@ -187,20 +198,11 @@ func (hd *handler) call(w http.ResponseWriter, r *http.Request, op string) {
 
 // do runs one operation of a session, for HTTP and WebSocket alike.
 func (hd *handler) do(ctx context.Context, s Session, op string, body []byte) (any, error) {
-	if len(body) == 0 {
-		body = []byte("{}")
-	}
-	decode := func(v any) error {
-		if err := json.Unmarshal(body, v); err != nil {
-			return invalid("decode body: %v", err)
-		}
-		return nil
-	}
 	h := hd.h
 	switch op {
 	case opPoll:
 		var in wirePoll
-		if err := decode(&in); err != nil {
+		if err := decode(body, &in); err != nil {
 			return nil, err
 		}
 		b, err := h.Poll(ctx, s, in.Max, time.Duration(in.WaitMS)*time.Millisecond)
@@ -210,27 +212,27 @@ func (hd *handler) do(ctx context.Context, s Session, op string, body []byte) (a
 		return toWireBatch(b), nil
 	case opAck:
 		var in Ref
-		if err := decode(&in); err != nil {
+		if err := decode(body, &in); err != nil {
 			return nil, err
 		}
 		dup, err := h.Ack(ctx, s, in)
 		return wireDuplicate{Duplicate: dup}, err
 	case opProgress:
 		var in wireProgress
-		if err := decode(&in); err != nil {
+		if err := decode(body, &in); err != nil {
 			return nil, err
 		}
 		return struct{}{}, h.Progress(ctx, s, in.Ref, in.Progress)
 	case opResult:
 		var in wireResult
-		if err := decode(&in); err != nil {
+		if err := decode(body, &in); err != nil {
 			return nil, err
 		}
 		dup, err := h.Finish(ctx, s, in.Ref, Result{ID: in.ResultID, State: in.State, Output: in.Output, Error: in.Error})
 		return wireDuplicate{Duplicate: dup}, err
 	case opInterruptAck:
 		var in Ref
-		if err := decode(&in); err != nil {
+		if err := decode(body, &in); err != nil {
 			return nil, err
 		}
 		return struct{}{}, h.AckInterrupt(ctx, s, in)
@@ -244,7 +246,7 @@ func (hd *handler) do(ctx context.Context, s Session, op string, body []byte) (a
 		return wireStatus{Draining: true}, nil
 	case opClose:
 		var in wireClose
-		if err := decode(&in); err != nil {
+		if err := decode(body, &in); err != nil {
 			return nil, err
 		}
 		return struct{}{}, h.Close(ctx, s, in.Leaving)
