@@ -1,12 +1,12 @@
 package crew
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
-	"strings"
 	"time"
 
 	"github.com/luminyra/cask"
@@ -48,39 +48,18 @@ func NewSQLStore(db *cask.DB, cfg SQLConfig) (*SQLStore, error) {
 	default:
 		return nil, invalid("unsupported dialect %q", d.Name())
 	}
-	prefix := cfg.Prefix
-	if prefix == "" {
-		prefix = "crew_"
+	prefix := cmp.Or(cfg.Prefix, "crew_")
+	_, base, err := cask.SplitName(prefix, 0)
+	if err != nil {
+		return nil, invalid("table prefix: %v", err)
 	}
-	parts := strings.Split(prefix, ".")
-	if len(parts) > 2 {
-		return nil, invalid("table prefix %q", prefix)
-	}
-	for _, p := range parts {
-		if !identifier(p) {
-			return nil, invalid("table prefix %q", prefix)
-		}
-	}
-	s.exec, s.intr = prefix+"executor", prefix+"interrupt"
-	s.index = parts[len(parts)-1]
+	s.exec, s.intr, s.index = prefix+"executor", prefix+"interrupt", base
 	return s, nil
 }
 
-func identifier(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i, c := range s {
-		if c != '_' && (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (i == 0 || c < '0' || c > '9') {
-			return false
-		}
-	}
-	return true
-}
-
 // Schema returns the statements that create crew's tables and indexes, if
-// they do not exist. Run them one at a time, or put them in a migration,
-// next to tide's and the outbox's.
+// they do not exist, one per element. Put them in a migration, next to tide's
+// and the outbox's.
 func (s *SQLStore) Schema() []string {
 	bigint, json, ts, boolean := "BIGINT", "JSONB", "TIMESTAMPTZ", "BOOLEAN"
 	if !s.postgres {
