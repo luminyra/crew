@@ -465,6 +465,9 @@ func TestDialWSRefused(t *testing.T) {
 	if err := l.send(wsIn{Op: "pull"}); err == nil {
 		t.Fatal("send after failure")
 	}
+	for ok := true; ok; { // batches the hub pushed before the failure
+		_, ok = l.take()
+	}
 	if _, err := l.poll(ctx, 0, time.Second); err == nil {
 		t.Fatal("poll after failure")
 	}
