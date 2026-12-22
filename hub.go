@@ -48,7 +48,8 @@ type Config struct {
 	MaxPollWait time.Duration
 	// PollInterval is how often a waiting poll or WebSocket session checks
 	// the database, for work enqueued on other replicas. Work enqueued
-	// through this Hub wakes waiting polls at once. Zero means 2 seconds.
+	// through this Hub wakes the polls it concerns at once. Zero means 2
+	// seconds.
 	PollInterval time.Duration
 	// MaxBatch caps the commands one poll returns. Zero means 32.
 	MaxBatch int
@@ -107,8 +108,10 @@ type Hub struct {
 	order []*kind
 	log   *slog.Logger
 
-	mu     sync.Mutex
-	signal chan struct{}
+	// waiters holds, per executor, the wake signals of its waiting polls and
+	// WebSocket sessions.
+	mu      sync.Mutex
+	waiters map[string]map[chan struct{}]bool
 
 	// cursors holds, per executor and kind, where the executor's next
 	// delivery claim continues after candidates its capabilities' versions
@@ -177,8 +180,8 @@ func New(cfg Config) (*Hub, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	h := &Hub{cfg: cfg, store: cfg.Store, kinds: map[string]*kind{}, log: cfg.Logger, signal: make(chan struct{}),
-		cursors: map[cursorKey]string{}}
+	h := &Hub{cfg: cfg, store: cfg.Store, kinds: map[string]*kind{}, log: cfg.Logger,
+		waiters: map[string]map[chan struct{}]bool{}, cursors: map[cursorKey]string{}}
 	if h.log == nil {
 		h.log = slog.Default()
 	}
@@ -207,18 +210,49 @@ func New(cfg Config) (*Hub, error) {
 
 func (h *Hub) now() time.Time { return h.cfg.Now().UTC().Truncate(time.Microsecond) }
 
-// wake wakes every waiting poll.
-func (h *Hub) wake() {
-	h.mu.Lock()
-	close(h.signal)
-	h.signal = make(chan struct{})
-	h.mu.Unlock()
+// wake wakes the waiting polls of the executor once the transaction in ctx
+// commits, or every waiting poll for anyExecutor.
+func (h *Hub) wake(ctx context.Context, executor string) {
+	h.store.afterCommit(ctx, func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if executor != anyExecutor {
+			wakeAll(h.waiters[executor])
+			return
+		}
+		for _, signals := range h.waiters {
+			wakeAll(signals)
+		}
+	})
 }
 
-func (h *Hub) waiter() <-chan struct{} {
+func wakeAll(signals map[chan struct{}]bool) {
+	for signal := range signals {
+		select {
+		case signal <- struct{}{}:
+		default: // already signaled
+		}
+	}
+}
+
+// waiter registers a wake signal for a poll of the executor, until stop is
+// called. A wake during a poll stays in the signal, so none is lost.
+func (h *Hub) waiter(executor string) (signal <-chan struct{}, stop func()) {
+	ch := make(chan struct{}, 1)
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.signal
+	if h.waiters[executor] == nil {
+		h.waiters[executor] = map[chan struct{}]bool{}
+	}
+	h.waiters[executor][ch] = true
+	return ch, func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		delete(h.waiters[executor], ch)
+		if len(h.waiters[executor]) == 0 {
+			delete(h.waiters, executor)
+		}
+	}
 }
 
 func (h *Hub) observe(ctx context.Context, e Event) {
@@ -304,7 +338,6 @@ func (h *Hub) Enqueue(ctx context.Context, e Enqueue) (Command, error) {
 		if err != nil {
 			return fromTide(err, out.State, out.ID, 0)
 		}
-		h.store.afterCommit(ctx, h.wake)
 		h.observeAfter(ctx, Event{Type: CommandEnqueued, Kind: k.Name, Command: p.ID, Executor: e.Executor, State: Queued})
 		return nil
 	})
@@ -602,7 +635,7 @@ func (h *Hub) drain(ctx context.Context, e executor) error {
 	if err := h.store.saveExecutor(ctx, e); err != nil {
 		return err
 	}
-	h.store.afterCommit(ctx, h.wake)
+	h.wake(ctx, e.ID)
 	h.observeAfter(ctx, Event{Type: SessionDraining, Executor: e.ID, Generation: e.Generation})
 	return nil
 }

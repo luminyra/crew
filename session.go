@@ -138,7 +138,7 @@ func (h *Hub) Open(ctx context.Context, executorID string, o Open) (Opened, erro
 			h.observeAfter(ctx, Event{Type: SessionFenced, Executor: executorID, Generation: out.Fenced})
 		}
 		h.observeAfter(ctx, Event{Type: SessionOpened, Executor: executorID, Generation: e.Generation})
-		h.store.afterCommit(ctx, h.wake)
+		h.wake(ctx, executorID) // ends the polls of the previous session
 		return nil
 	})
 	if err != nil {
@@ -265,6 +265,7 @@ func (h *Hub) Close(ctx context.Context, s Session, leaving string) error {
 		}
 		h.observeAfter(ctx, Event{Type: SessionClosed, Executor: s.Executor, Generation: s.Generation})
 		h.forgetCursors(s.Executor)
+		h.wake(ctx, s.Executor) // ends the session's polls
 		return nil
 	})
 }
@@ -382,8 +383,9 @@ func (h *Hub) Poll(ctx context.Context, s Session, max int, wait time.Duration) 
 	wait = min(wait, h.cfg.MaxPollWait)
 	deadline := h.cfg.Now().Add(wait)
 	var draining *bool
+	signal, stop := h.waiter(s.Executor)
+	defer stop()
 	for {
-		signal := h.waiter()
 		b, err := h.pollOnce(ctx, s, max)
 		if err != nil {
 			return Batch{}, h.reject(ctx, s, Ref{}, err)

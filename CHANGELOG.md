@@ -6,6 +6,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- A command for one executor, its cancellation, a new session and a drain wake only the waiting polls of that executor, instead of every poll and WebSocket on the hub. With 50 executors waiting, a command for one costs 12 statements instead of 355, and opening a session 14 instead of 155. A command for anyone still wakes them all.
+- `Close` ends the waiting polls of the session at once, instead of at the next `PollInterval`.
+
 ## [0.3.2] - 2026-12-20
 
 Released as `v0.3.2`.

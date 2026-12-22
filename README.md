@@ -675,7 +675,9 @@ handlers apply. crew does not import OpenTelemetry.
   runnable commands of the kind. Prefer separate kinds, or capability
   names, for disjoint executor pools.
 - Work enqueued on another replica reaches waiting polls within
-  `PollInterval`; work enqueued through the same `Hub` wakes them at once.
+  `PollInterval`; work enqueued through the same `Hub` wakes them at once. A
+  command for one executor wakes only that executor's polls; a command for
+  anyone wakes every waiting poll of the `Hub`.
 - Each poll is a database transaction that locks the executor row. A
   waiting poll or WebSocket repeats it every `PollInterval`.
 - Kinds are named per `Hub`; every replica must register the same kinds.

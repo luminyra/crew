@@ -299,16 +299,16 @@ type Notice struct {
 }
 
 // entered writes the interrupt of a canceled command that an executor
-// held, inside the transition's transaction, wakes polls when a command is
-// queued, and stages the notice.
+// held, inside the transition's transaction, wakes the polls that a queued or
+// canceled command concerns, and stages the notice.
 func (h *Hub) entered(ctx context.Context, k Kind, e tide.Entry[data]) ([]dove.Message, error) {
 	p, st := e.Process, State(e.State)
 	switch st {
 	case Queued:
-		h.store.afterCommit(ctx, h.wake)
+		h.wake(ctx, p.Subject)
 	case Canceled:
-		h.store.afterCommit(ctx, h.wake)
 		if e.PrevLease.Owner != "" {
+			h.wake(ctx, e.PrevLease.Owner)
 			if err := h.store.putInterrupt(ctx, interrupt{
 				Command: p.ID, Kind: k.Name, Executor: e.PrevLease.Owner, Delivery: e.PrevLease.Generation,
 				Reason: p.Reason, Requested: p.Updated,

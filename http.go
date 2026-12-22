@@ -351,8 +351,9 @@ func (c *wsSession) run(ctx context.Context, cancel context.CancelFunc) {
 	var draining *bool
 	tick := time.NewTicker(h.cfg.PollInterval)
 	defer tick.Stop()
+	signal, stop := h.waiter(c.s.Executor)
+	defer stop()
 	for {
-		signal := h.waiter()
 		max := 0
 		if pull >= 0 {
 			max = pull
