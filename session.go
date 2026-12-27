@@ -496,6 +496,9 @@ func (h *Hub) deliver(ctx context.Context, e executor, want int) ([]Assignment, 
 			Match:       func(p tide.Process[data]) bool { return meets(e.Capabilities, p.Data.Requires) },
 		},
 	}
+	if group := h.cfg.groups[e.ID]; group != "" {
+		claim.Filter.Subjects = append(claim.Filter.Subjects, group)
+	}
 	var out []Assignment
 	kinds := slices.Clone(h.order)
 	for len(out) < want && len(kinds) > 0 {

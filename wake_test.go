@@ -165,3 +165,69 @@ func TestWakesOnlyTheExecutorConcerned(t *testing.T) {
 		}
 	})
 }
+
+func TestGroupWake(t *testing.T) {
+	engine, err := tide.New(tide.NewMemoryStore(), tide.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{Engine: engine, Store: NewMemoryStore(), Kinds: []Kind{{Name: "job"}}}
+	cfg.SetExecutorGroup("a", "both")
+	cfg.SetExecutorGroup("b", "both")
+	h, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.SetExecutorGroup("b", "elsewhere") // New took a snapshot
+	a, stopA := h.waiter("a")
+	defer stopA()
+	b, stopB := h.waiter("b")
+	defer stopB()
+	other, stopOther := h.waiter("other")
+	defer stopOther()
+	if _, err := h.Enqueue(t.Context(), Enqueue{Kind: "job", Executor: "both"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(a) != 1 || len(b) != 1 || len(other) != 0 {
+		t.Fatal("expected wake for both members and nobody else")
+	}
+}
+
+// blockedPoll models the long poll that keeps receiving interrupts while
+// a worker has no free slots.
+type blockedPoll struct {
+	link
+	waiting chan int
+}
+
+func (l blockedPoll) poll(ctx context.Context, max int, _ time.Duration) (wireBatch, error) {
+	l.waiting <- max
+	if max == 0 {
+		<-ctx.Done()
+		return wireBatch{}, errLinkDown
+	}
+	return wireBatch{}, nil
+}
+
+func TestWorkerPollsAgainOnFreeSlot(t *testing.T) {
+	job := &Job{ID: "first"}
+	r := &run{w: &Worker{Concurrency: 1}, changed: make(chan struct{}), jobs: map[string]*jobState{job.ID: {job: job}}}
+	l := blockedPoll{waiting: make(chan int, 1)}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.poll(ctx, l, time.Minute)
+		done <- err
+	}()
+	if got := <-l.waiting; got != 0 {
+		t.Fatalf("busy worker polled for %d", got)
+	}
+	r.forget(job)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.poll(ctx, l, time.Minute); err != nil || <-l.waiting != 1 {
+		t.Fatalf("free slot not offered: %v", err)
+	}
+}

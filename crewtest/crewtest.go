@@ -99,6 +99,8 @@ func (f *Fixture) open(ts tide.Store, cs crew.Store) {
 	if f.h.Staged != nil {
 		cfg.Topic = Topic
 	}
+	cfg.SetExecutorGroup("member-a", "group")
+	cfg.SetExecutorGroup("member-b", "group")
 	hub, err := crew.New(cfg)
 	if err != nil {
 		f.T.Fatal(err)
@@ -214,6 +216,7 @@ func Run(t *testing.T, h Harness) {
 		"Expiry":               expiry,
 		"Draining":             draining,
 		"CapabilityRouting":    capabilityRouting,
+		"ExecutorGroup":        executorGroup,
 		"Restart":              restart,
 		"CloseReleases":        closeReleases,
 		"ResolveUnknown":       resolveUnknown,
@@ -230,6 +233,42 @@ func Run(t *testing.T, h Harness) {
 			}
 			fn(t, New(t, h))
 		})
+	}
+}
+
+func executorGroup(t *testing.T, f *Fixture) {
+	ctx := t.Context()
+	a, b := f.Open("member-a").Session, f.Open("member-b").Session
+	other := f.Open("member-c").Session // identical capabilities, not a member
+	one := f.Enqueue(crew.Enqueue{Kind: "shell", Executor: "group"})
+	two := f.Enqueue(crew.Enqueue{Kind: "shell", Executor: "group"})
+	f.Enqueue(crew.Enqueue{Kind: "shell", Executor: "group", Requires: []crew.Requirement{{Name: "extra"}}})
+	if batch := f.Poll(other, 3); len(batch.Commands) != 0 {
+		t.Fatal("group command leaked to an outsider")
+	}
+	lost := ref(f.Poll(a, 1).Commands[0])
+	running := f.Take(b)
+	if lost.ID != one.ID || running.ID != two.ID || len(f.Poll(b, 3).Commands) != 0 {
+		t.Fatal("group delivery ignored a lease or capability")
+	}
+	f.Sweep(11 * time.Second)
+	retry := f.Take(b)
+	if retry.ID != lost.ID || retry.Delivery <= lost.Delivery {
+		t.Fatalf("redelivery %+v", retry)
+	}
+	_, err := f.Hub.Ack(ctx, a, lost)
+	want(t, err, crew.ErrStaleDelivery)
+	_, err = f.Hub.Finish(ctx, a, retry, ok(retry, "wrong-member"))
+	want(t, err, crew.ErrStaleDelivery)
+	_, err = f.Hub.Cancel(ctx, retry.Kind, retry.ID, "stop")
+	want(t, err, nil)
+	if len(f.Poll(a, 1).Interrupts) != 0 || len(f.Poll(b, 1).Interrupts) != 1 {
+		t.Fatal("interrupt did not reach the current holder exclusively")
+	}
+	f.Sweep(31 * time.Second)
+	wantState(t, f.State(running), crew.Unknown)
+	if len(f.Poll(a, 1).Commands) != 0 {
+		t.Fatal("replayed acknowledged non-idempotent command")
 	}
 }
 

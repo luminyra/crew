@@ -230,7 +230,8 @@ type run struct {
 	link      link // nil while disconnected
 	gen       int64
 	jobs      map[string]*jobState
-	changed   chan struct{} // closed and replaced when link or jobs change
+	changed   chan struct{}      // closed and replaced when link or jobs change
+	fullPoll  context.CancelFunc // stops an interrupt-only poll when capacity returns
 	draining  bool
 	abandoned bool
 }
@@ -337,13 +338,7 @@ func (r *run) session(ctx context.Context) (bool, error) {
 	}
 	served := false
 	for {
-		r.mu.Lock()
-		free := max(r.w.Concurrency, 1) - len(r.jobs)
-		if r.draining {
-			free = 0
-		}
-		r.mu.Unlock()
-		b, err := l.poll(ctx, max(free, 0), wait)
+		b, err := r.poll(ctx, l, wait)
 		if err != nil {
 			return served, err
 		}
@@ -364,6 +359,34 @@ func (r *run) session(ctx context.Context) (bool, error) {
 			}
 		}
 	}
+}
+
+// poll still listens for interrupts at capacity. When a slot opens, ask
+// for work immediately instead of waiting for the full long-poll timeout.
+func (r *run) poll(ctx context.Context, l link, wait time.Duration) (wireBatch, error) {
+	r.mu.Lock()
+	free := max(r.w.Concurrency, 1) - len(r.jobs)
+	if r.draining {
+		r.mu.Unlock()
+		return l.poll(ctx, 0, wait)
+	}
+	if free > 0 {
+		r.mu.Unlock()
+		return l.poll(ctx, free, wait)
+	}
+	pollCtx, cancel := context.WithCancel(ctx)
+	r.fullPoll = cancel
+	r.mu.Unlock()
+	b, err := l.poll(pollCtx, 0, wait)
+	r.mu.Lock()
+	r.fullPoll = nil
+	r.mu.Unlock()
+	// A canceled HTTP request is reported as a transport failure.
+	if pollCtx.Err() != nil && ctx.Err() == nil && (errors.Is(err, context.Canceled) || errors.Is(err, errLinkDown)) {
+		err = nil
+	}
+	cancel()
+	return b, err
 }
 
 // accept acknowledges a delivered command and starts it, unless it runs
@@ -467,6 +490,9 @@ func (r *run) forget(job *Job) {
 	defer r.mu.Unlock()
 	if j := r.jobs[job.ID]; j != nil && j.job == job {
 		delete(r.jobs, job.ID)
+		if r.fullPoll != nil {
+			r.fullPoll()
+		}
 		r.notify()
 	}
 }

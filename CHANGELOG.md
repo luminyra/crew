@@ -6,6 +6,18 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-27
+
+Released as `v0.5.0`.
+
+### Added
+
+- `Config.SetExecutorGroup` grants selected workers access to the same durable command target. Membership comes from the hub, and each delivery keeps its individual executor and lease.
+
+### Fixed
+
+- A worker at capacity now requests work as soon as a slot opens, even while a long poll or WebSocket pull is waiting for interrupts.
+
 ## [0.4.0] - 2026-12-23
 
 Released as `v0.4.0`.

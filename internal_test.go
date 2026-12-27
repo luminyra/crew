@@ -250,6 +250,8 @@ func TestConfigErrors(t *testing.T) {
 		"no kinds":         {Engine: engine, Store: store},
 		"negative":         {Engine: engine, Store: store, Kinds: k, LeaseTTL: -1},
 		"negative batch":   {Engine: engine, Store: store, Kinds: k, MaxBatch: -1},
+		"wildcard group":   {Engine: engine, Store: store, Kinds: k, groups: map[string]string{"member": "*"}},
+		"self group":       {Engine: engine, Store: store, Kinds: k, groups: map[string]string{"member": "member"}},
 		"unnamed kind":     {Engine: engine, Store: store, Kinds: []Kind{{}}},
 		"negative attempt": {Engine: engine, Store: store, Kinds: []Kind{{Name: "a", MaxAttempts: -1}}},
 		"negative expiry":  {Engine: engine, Store: store, Kinds: []Kind{{Name: "a", Expiry: -1}}},

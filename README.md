@@ -280,7 +280,8 @@ optional versions. A command's requirements are its kind's plus
 `Enqueue.Requires`. A requirement is met by a capability of that name
 whose version is at least `MinVersion`; versions compare as dotted
 numbers, so `1.10` is above `1.9`. A command with `Enqueue.Executor` goes
-only to that executor, which must still meet its requirements.
+to that executor or a member of its configured group. Every recipient
+must still meet the requirements.
 
 Each kind delivers its oldest command first. When a poll asks for
 several commands, the kinds take turns in `Config.Kinds` order, one
@@ -293,6 +294,30 @@ lacks, the hub remembers where it stopped for that executor and kind, and
 its next poll continues after them, starting from the oldest again once it
 reaches the end. A long run of such commands delays the ones behind it by
 a poll or a few, but never starves them.
+
+### Share a target among trusted executors
+
+Give every worker its own authenticated ID. Register members on each
+hub they poll, before calling `crew.New`.
+
+```go
+cfg.SetExecutorGroup("render-1", "render")
+cfg.SetExecutorGroup("render-2", "render")
+// Enqueue with Executor: "render" on any replica.
+```
+
+Group names share the executor ID namespace. Reserve the group name in
+`Identify` unless a worker with that exact ID should keep receiving work
+during an upgrade. Bind membership from trusted server configuration.
+An executor announcing a group name as a capability gains no access.
+Each member has one group and can also receive commands sent to its own ID.
+
+Members compete for the same durable commands as slots open. The target
+stays in `Command.Executor`, and `Command.Holder` identifies the actual
+worker. Its session owns the lease and receives interrupts. If that
+worker disappears, another member can take an unacknowledged delivery
+after its timeout. For acknowledged commands the kind's ordinary
+idempotency and retry rules apply.
 
 ### Cancel a command
 

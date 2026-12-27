@@ -7,6 +7,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"log/slog"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -63,6 +64,21 @@ type Config struct {
 	// command event, for metrics, traces and audit logs. It must be quick;
 	// a panic is recovered and logged.
 	Observe func(ctx context.Context, e Event)
+	groups  map[string]string
+}
+
+// SetExecutorGroup allows executor to claim commands addressed to group
+// in addition to its own, subject to the same capability checks. The
+// assignment is local to this hub and must come from trusted configuration,
+// never the executor's announcement. The group shares the executor ID
+// namespace: an executor named group can still take those commands too.
+// Reserve that ID in the transport's Identify unless this is intended.
+// Configure each member on every hub it polls before calling New.
+func (c *Config) SetExecutorGroup(executor, group string) {
+	if c.groups == nil {
+		c.groups = make(map[string]string)
+	}
+	c.groups[executor] = group
 }
 
 // EventType names an [Event].
@@ -102,11 +118,12 @@ type Event struct {
 // Hub dispatches commands to executor sessions. It is safe for concurrent
 // use, and hubs in several replicas can share a database.
 type Hub struct {
-	cfg   Config
-	store Store
-	kinds map[string]*kind
-	order []*kind
-	log   *slog.Logger
+	cfg     Config
+	store   Store
+	kinds   map[string]*kind
+	order   []*kind
+	log     *slog.Logger
+	members map[string][]string
 
 	// waiters holds, per executor, the wake signals of its waiting polls and
 	// WebSocket sessions.
@@ -180,8 +197,15 @@ func New(cfg Config) (*Hub, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	h := &Hub{cfg: cfg, store: cfg.Store, kinds: map[string]*kind{}, log: cfg.Logger,
+	cfg.groups = maps.Clone(cfg.groups)
+	h := &Hub{cfg: cfg, store: cfg.Store, kinds: map[string]*kind{}, log: cfg.Logger, members: map[string][]string{},
 		waiters: map[string]map[chan struct{}]bool{}, cursors: map[cursorKey]string{}}
+	for executor, group := range cfg.groups {
+		if executor == "" || group == "" || executor == anyExecutor || group == anyExecutor || group == executor {
+			return nil, invalid("invalid group %q for executor %q", group, executor)
+		}
+		h.members[group] = append(h.members[group], executor)
+	}
 	if h.log == nil {
 		h.log = slog.Default()
 	}
@@ -218,6 +242,9 @@ func (h *Hub) wake(ctx context.Context, executor string) {
 		defer h.mu.Unlock()
 		if executor != anyExecutor {
 			wakeAll(h.waiters[executor])
+			for _, member := range h.members[executor] {
+				wakeAll(h.waiters[member])
+			}
 			return
 		}
 		for _, signals := range h.waiters {
@@ -289,7 +316,8 @@ type Enqueue struct {
 	// key that a command already has returns that command and
 	// ErrDuplicate. Empty means every Enqueue creates a command.
 	Key string
-	// Executor, when set, sends the command to that executor only.
+	// Executor, when set, sends the command to that executor or one of
+	// the members assigned to that name by Config.SetExecutorGroup.
 	// Otherwise any executor whose capabilities meet Requires gets it.
 	Executor string
 	// Requires lists the capabilities the command needs, in addition to
