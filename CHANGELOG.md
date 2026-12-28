@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Optional `Worker.Results` and `NewFileResultStore` recover unconfirmed handler results after a process restart. The worker resends the original result only for a delivery the hub still grants it.
+
 ## [0.5.0] - 2026-12-27
 
 Released as `v0.5.0`.

@@ -224,7 +224,7 @@ func (hd *handler) do(ctx context.Context, s Session, op string, body []byte) (a
 		}
 		return struct{}{}, h.Progress(ctx, s, in.Ref, in.Progress)
 	case opResult:
-		var in wireResult
+		var in PendingResult
 		if err := decode(body, &in); err != nil {
 			return nil, err
 		}

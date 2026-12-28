@@ -94,6 +94,10 @@ type Worker struct {
 	Header http.Header
 	// Handler runs the commands.
 	Handler Handler
+	// Results optionally journals finished results before sending them.
+	// Run offers saved deliveries for resumption and only resends
+	// results the new session holds. It never replays a saved handler.
+	Results ResultStore
 	// Capabilities and Info are announced with every new session.
 	Capabilities []Capability
 	Info         any
@@ -150,6 +154,11 @@ func (w *Worker) Run(ctx context.Context) error {
 	defer stopLife()
 	r.jobsCtx, r.stopJobs = context.WithCancelCause(context.WithoutCancel(ctx))
 	defer r.stopJobs(nil)
+	if w.Results != nil {
+		if err := r.restore(ctx); err != nil {
+			return err
+		}
+	}
 	timeout := w.DrainTimeout
 	if timeout <= 0 {
 		timeout = 30 * time.Second
@@ -252,6 +261,55 @@ func (r *run) current() (link, <-chan struct{}) {
 	return r.link, r.changed
 }
 
+// restore occupies a slot per saved delivery before the first Open.
+// Until the hub answers Resume there is no link for report to use.
+func (r *run) restore(ctx context.Context) error {
+	results, err := r.w.Results.Pending(ctx)
+	if err != nil {
+		return err
+	}
+	seen := make(map[string]bool, len(results))
+	for _, res := range results {
+		if !res.valid() || seen[res.ID] {
+			return invalid("invalid or repeated pending delivery")
+		}
+		seen[res.ID] = true
+	}
+	for _, res := range results {
+		job := &Job{Kind: res.Kind, ID: res.ID, Delivery: res.Delivery, r: r}
+		jctx, cancel := context.WithCancelCause(r.jobsCtx)
+		r.mu.Lock()
+		r.jobs[job.ID] = &jobState{job: job, cancel: cancel}
+		r.mu.Unlock()
+		r.wg.Go(func() {
+			defer cancel(nil)
+			defer r.forget(job)
+			r.report(jctx, job, res, true)
+		})
+	}
+	return nil
+}
+
+// A missing or contradictory answer must never authorize a resend.
+func checkResume(requested []Ref, reply wireOpened) error {
+	pending := make(map[Ref]bool, len(requested))
+	for _, ref := range requested {
+		pending[ref] = true
+	}
+	for _, refs := range [][]Ref{reply.Resumed, reply.Gone} {
+		for _, ref := range refs {
+			if !pending[ref] {
+				return invalid("unexpected delivery in resume reply")
+			}
+			delete(pending, ref)
+		}
+	}
+	if len(pending) != 0 {
+		return invalid("missing delivery in resume reply")
+	}
+	return nil
+}
+
 // loop keeps a session open until ctx ends.
 func (r *run) loop(ctx context.Context) error {
 	attempt := 0
@@ -297,6 +355,11 @@ func (r *run) session(ctx context.Context) (bool, error) {
 	if err := h.do(ctx, "sessions", open, &opened); err != nil {
 		return false, err
 	}
+	if r.w.Results != nil {
+		if err := checkResume(open.Resume, opened); err != nil {
+			return false, err
+		}
+	}
 	h.gen = opened.Generation
 	var l link = h
 	if r.w.WebSocket {
@@ -310,7 +373,7 @@ func (r *run) session(ctx context.Context) (bool, error) {
 	r.mu.Lock()
 	r.link, r.gen = l, opened.Generation
 	for _, g := range opened.Gone {
-		if j := r.jobs[g.ID]; j != nil && j.job.Delivery == g.Delivery {
+		if j := r.jobs[g.ID]; j != nil && j.job.ref() == g {
 			j.cancel(ErrStaleDelivery)
 			delete(r.jobs, g.ID)
 		}
@@ -426,7 +489,7 @@ func (r *run) accept(ctx context.Context, l link, c wireCommand) error {
 // execute runs a job and reports its result until the hub has it.
 func (r *run) execute(ctx context.Context, cancel context.CancelCauseFunc, job *Job) {
 	defer cancel(nil)
-	res := wireResult{Ref: job.ref(), ResultID: newResultID(), State: Succeeded}
+	res := PendingResult{Ref: job.ref(), ResultID: newResultID(), State: Succeeded}
 	out, err := r.call(ctx, job)
 	if err != nil {
 		res.State = Failed
@@ -440,14 +503,38 @@ func (r *run) execute(ctx context.Context, cancel context.CancelCauseFunc, job *
 		}
 	}
 	defer r.forget(job)
+	if store := r.w.Results; store != nil {
+		for attempt := 1; ; attempt++ {
+			if err := store.Save(r.jobsCtx, res); err == nil {
+				break
+			}
+			r.log.WarnContext(ctx, "crew: could not save result", slog.String("command", job.ID))
+			if !r.w.Backoff.Wait(r.jobsCtx, attempt) {
+				return
+			}
+		}
+	}
+	r.report(ctx, job, res, false)
+}
+
+// report keeps a saved result across disconnects and shutdown. Only an
+// acknowledgement or a definitive refusal retires the record.
+func (r *run) report(ctx context.Context, job *Job, res PendingResult, recovered bool) {
 	for attempt := 1; ; attempt++ {
 		r.mu.Lock()
+		j := r.jobs[job.ID]
 		abandoned := r.abandoned
+		l, changed := r.link, r.changed
 		r.mu.Unlock()
+		if recovered && (j == nil || j.job != job) {
+			// Only a live handler can report a late outcome after Gone.
+			// A saved result requires explicit resumption.
+			r.retire(res, false)
+			return
+		}
 		if abandoned && errors.Is(context.Cause(ctx), ErrInterrupted) {
 			return // the worker stopped: leave the command to the hub's policy
 		}
-		l, changed := r.current()
 		if l == nil {
 			select {
 			case <-changed:
@@ -459,9 +546,11 @@ func (r *run) execute(ctx context.Context, cancel context.CancelCauseFunc, job *
 		err := l.call(r.jobsCtx, opResult, res, nil)
 		switch {
 		case err == nil:
+			r.retire(res, true)
 			return
 		case errors.Is(err, ErrFinished), errors.Is(err, ErrStaleDelivery), errors.Is(err, ErrNotFound), errors.Is(err, ErrInvalid):
 			r.log.InfoContext(ctx, "crew: result refused", slog.String("command", job.ID), slog.Any("error", err))
+			r.retire(res, false)
 			return
 		case errors.Is(err, ErrStaleSession):
 			select { // wait for the next session
@@ -473,6 +562,15 @@ func (r *run) execute(ctx context.Context, cancel context.CancelCauseFunc, job *
 			if !r.w.Backoff.Wait(r.jobsCtx, attempt) {
 				return
 			}
+		}
+	}
+}
+
+func (r *run) retire(res PendingResult, confirmed bool) {
+	if store := r.w.Results; store != nil {
+		if err := store.Remove(r.jobsCtx, res, confirmed); err != nil {
+			// The record is safe to offer on the next restart.
+			r.log.Warn("crew: could not remove result", slog.String("command", res.ID))
 		}
 	}
 }

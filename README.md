@@ -647,6 +647,40 @@ sends:
 `job.Progress(ctx, v)` reports progress; `job.Decode(&v)` decodes the
 payload. A handler panic fails the command with code `panic`.
 
+### Recover a finished result after the executor restarts
+
+Set `Worker.Results` to journal a completed result before sending it to the hub.
+For example, the executor can keep its pending results under a private state directory.
+
+```go
+results, err := crew.NewFileResultStore(stateDir, hubOrigin+"|"+appID+"|"+machineID)
+if err != nil {
+    return err
+}
+worker.Results = results
+return worker.Run(ctx)
+```
+
+Use a distinct scope per hub, application and authenticated executor, and run one
+worker per scope. The file store creates an owner-only subdirectory under a trusted
+parent on local disk. Results and error messages are stored in plaintext. Use a
+different `ResultStore` if the application requires encryption or an audit record.
+Never put a credential in the scope.
+
+On startup the worker offers the saved command kind, ID and delivery number to
+the hub. If the hub resumes that delivery, the worker sends its original result
+ID, state and output without calling the handler. The worker retires the record
+after confirmation. If the hub replies `gone` or permanently refuses that result,
+the worker retires it with `confirmed=false`. The application can query the hub
+to distinguish a previously accepted result from a canceled or unknown command.
+A malformed journal or incomplete resume reply stops recovery.
+
+Storage failure prevents a new report from being sent until the worker can
+record it. The worker logs a failed removal and offers the record at the next
+restart. A process exit before saving the outcome still requires the hub's
+normal lease handling and any application-specific reconciliation. Recovery
+does not restart an in-flight handler or repeat its external actions.
+
 ## Storage
 
 `crew.NewSQLStore(db, crew.SQLConfig{})` uses the cask DB that tide's SQL

@@ -8,8 +8,8 @@
 // to one executor session, running under a lease once acknowledged, and
 // then succeeded, failed, canceled or expired. A lost execution is queued
 // again when its [Kind] is idempotent and becomes Unknown otherwise, for
-// the application to resolve. Nothing is deleted on delivery, so a crash
-// anywhere loses no command and no result.
+// the application to resolve. A worker can journal a finished result with
+// [ResultStore] for resumption after the executor process restarts.
 //
 // Each executor has one live session. Opening a session increments a
 // generation stored in the database and fences the previous session: its

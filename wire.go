@@ -63,7 +63,9 @@ type wireProgress struct {
 	Progress jsontext.Value `json:"progress"`
 }
 
-type wireResult struct {
+// PendingResult is a finished handler's wire result. Its delivery and
+// result ID never change, even after a restart.
+type PendingResult struct {
 	Ref
 	ResultID string         `json:"result_id"`
 	State    State          `json:"state"`
