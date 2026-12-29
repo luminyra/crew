@@ -6,6 +6,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-29
+
+Released as `v0.6.1`.
+
+### Dependencies
+
+- [`crew`](https://github.com/luminyra/crew/compare/v0.6.0...v0.6.1) updates its Go module dependencies, including `cask v0.8.1`, `dove v0.6.0`, `resil v0.8.1`, `seal v0.11.0`.
+
 ## [0.6.0] - 2026-12-29
 
 Released as `v0.6.0`.
