@@ -130,7 +130,7 @@ func (c *testClock) advance(d time.Duration) {
 	c.now = c.now.Add(d)
 }
 
-func newTestHub(t *testing.T, store Store, observe func(context.Context, Event)) (*Hub, *tide.Engine, *testClock) {
+func newTestHub(t testing.TB, store Store, observe func(context.Context, Event)) (*Hub, *tide.Engine, *testClock) {
 	t.Helper()
 	clock := &testClock{now: time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)}
 	engine, err := tide.New(tide.NewMemoryStore(), tide.Config{Now: clock.Now, Logger: quiet})
@@ -651,4 +651,52 @@ func TestCodeStatus(t *testing.T) {
 			t.Errorf("%s: remote error %v", body.Code, re)
 		}
 	}
+}
+
+func TestRunningLeaseRenewalAndRedelivery(t *testing.T) {
+	h, _, clock := newTestHub(t, NewMemoryStore(), nil)
+	h.cfg.AckTimeout = 2 * h.cfg.LeaseTTL
+	ctx := t.Context()
+	o, err := h.Open(ctx, "worker", Open{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		if _, err := h.Enqueue(ctx, Enqueue{Kind: "shell", Payload: i}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	batch, err := h.Poll(ctx, o.Session, 2, 0)
+	if err != nil || len(batch.Commands) != 2 {
+		t.Fatalf("initial poll: %+v, %v", batch, err)
+	}
+	running, pending := batch.Commands[0], batch.Commands[1]
+	if _, err := h.Ack(ctx, o.Session, Ref{Kind: running.Kind, ID: running.ID, Delivery: running.Delivery}); err != nil {
+		t.Fatal(err)
+	}
+	checkExpiry := func(a Assignment, want time.Time) {
+		t.Helper()
+		p, err := h.kinds[a.Kind].t.Get(ctx, a.ID)
+		if err != nil || !p.Lease.Expires.Equal(want) {
+			t.Fatalf("%s expiry: got %v, %v, want %v", a.ID, p.Lease.Expires, err, want)
+		}
+	}
+	start := clock.Now()
+	clock.advance(h.cfg.LeaseTTL/2 - time.Microsecond)
+	if _, err := h.Heartbeat(ctx, o.Session); err != nil {
+		t.Fatal(err)
+	}
+	checkExpiry(running, start.Add(h.cfg.LeaseTTL))
+	clock.advance(time.Microsecond)
+	batch, err = h.Poll(ctx, o.Session, 0, 0)
+	if err != nil || len(batch.Commands) != 1 || batch.Commands[0].ID != pending.ID || batch.Commands[0].Delivery != pending.Delivery {
+		t.Fatalf("redelivery: %+v, %v", batch, err)
+	}
+	checkExpiry(running, clock.Now().Add(h.cfg.LeaseTTL))
+	clock.advance(h.cfg.LeaseTTL / 2)
+	if _, err := h.Heartbeat(ctx, o.Session); err != nil {
+		t.Fatal(err)
+	}
+	checkExpiry(running, clock.Now().Add(h.cfg.LeaseTTL))
+	checkExpiry(pending, start.Add(h.cfg.AckTimeout))
 }

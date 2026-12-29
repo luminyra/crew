@@ -102,7 +102,7 @@ func (h *Hub) Open(ctx context.Context, executorID string, o Open) (Opened, erro
 		for _, r := range o.Resume {
 			resume[r.ID] = r
 		}
-		held, err := h.leases(ctx, executorID)
+		held, err := h.leases(ctx, tide.Query{LeaseOwner: executorID})
 		if err != nil {
 			return err
 		}
@@ -157,10 +157,10 @@ type held struct {
 
 // leases lists the commands leased to the executor, kind by kind, oldest
 // first within a kind.
-func (h *Hub) leases(ctx context.Context, executorID string) ([]held, error) {
+func (h *Hub) leases(ctx context.Context, q tide.Query) ([]held, error) {
 	var out []held
 	for _, k := range h.order {
-		q := tide.Query{LeaseOwner: executorID, Limit: 1000}
+		q.After, q.Limit = "", 1000
 		for {
 			page, err := k.t.List(ctx, q)
 			if err != nil {
@@ -252,7 +252,7 @@ func (h *Hub) Close(ctx context.Context, s Session, leaving string) error {
 		if err := h.store.saveExecutor(ctx, e); err != nil {
 			return err
 		}
-		held, err := h.leases(ctx, s.Executor)
+		held, err := h.leases(ctx, tide.Query{LeaseOwner: s.Executor})
 		if err != nil {
 			return err
 		}
@@ -286,8 +286,7 @@ func (h *Hub) Heartbeat(ctx context.Context, s Session) (Status, error) {
 			return err
 		}
 		st.Draining = e.Draining
-		_, err = h.alive(ctx, s)
-		return err
+		return h.alive(ctx, s)
 	})
 	return st, h.reject(ctx, s, Ref{}, err)
 }
@@ -306,30 +305,34 @@ func (h *Hub) DrainSession(ctx context.Context, s Session) error {
 }
 
 // alive records the session's activity and renews the leases of its
-// running commands that are past half their TTL. It returns the commands
-// the executor holds.
-func (h *Hub) alive(ctx context.Context, s Session) ([]held, error) {
+// running commands that are past half their TTL.
+func (h *Hub) alive(ctx context.Context, s Session) error {
 	now := h.now()
 	if ok, err := h.store.touch(ctx, s.Executor, s.Generation, now); err != nil {
-		return nil, err
+		return err
 	} else if !ok {
-		return nil, staleSession(s.Executor, s.Generation)
+		return staleSession(s.Executor, s.Generation)
 	}
-	held, err := h.leases(ctx, s.Executor)
+	q := tide.Query{LeaseOwner: s.Executor, States: []tide.State{tide.State(Running)}}
+	// Older Tide stores rely on the expiry check below.
+	if filter, ok := any(q).(interface{ WithLeaseExpiresBy(time.Time) tide.Query }); ok {
+		q = filter.WithLeaseExpiresBy(now.Add(h.cfg.LeaseTTL / 2))
+	}
+	held, err := h.leases(ctx, q)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	for _, l := range held {
 		p := l.p
-		if State(p.State) != Running || p.Lease.Expires.Sub(now) > h.cfg.LeaseTTL/2 {
+		if p.Lease.Expires.Sub(now) > h.cfg.LeaseTTL/2 {
 			continue
 		}
 		if _, err := l.k.t.Heartbeat(ctx, p.ID, p.Lease, h.cfg.LeaseTTL); err != nil &&
 			!errors.Is(err, tide.ErrStaleLease) && !errors.Is(err, tide.ErrFinished) {
-			return nil, err // a lease the sweeper or a cancel just ended is no error
+			return err // a lease the sweeper or a cancel just ended is no error
 		}
 	}
-	return held, nil
+	return nil
 }
 
 // Assignment is a command delivered to a session.
@@ -419,8 +422,7 @@ func (h *Hub) pollOnce(ctx context.Context, s Session, max int) (Batch, error) {
 		if err != nil {
 			return err
 		}
-		held, err := h.alive(ctx, s)
-		if err != nil {
+		if err := h.alive(ctx, s); err != nil {
 			return err
 		}
 		b.Draining = e.Draining
@@ -431,17 +433,16 @@ func (h *Hub) pollOnce(ctx context.Context, s Session, max int) (Batch, error) {
 		for _, i := range ints {
 			b.Interrupts = append(b.Interrupts, Interrupt{Kind: i.Kind, ID: i.Command, Delivery: i.Delivery, Reason: i.Reason})
 		}
-		pending := 0
+		held, err := h.leases(ctx, tide.Query{LeaseOwner: s.Executor, States: []tide.State{tide.State(Delivered)}})
+		if err != nil {
+			return err
+		}
 		for _, l := range held {
-			if State(l.p.State) != Delivered {
-				continue
-			}
-			pending++
 			if len(b.Commands) < h.cfg.MaxBatch {
 				b.Commands = append(b.Commands, assignment(l.k, l.p))
 			}
 		}
-		want := min(max, h.cfg.MaxBatch) - pending
+		want := min(max, h.cfg.MaxBatch) - len(held)
 		if e.Draining || want <= 0 {
 			return nil
 		}
