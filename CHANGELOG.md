@@ -6,6 +6,18 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-29
+
+Released as `v0.6.2`.
+
+### Changed
+
+- Narrow lease scans on polls and heartbeats using Tide expiry filtering.
+
+### Fixed
+
+- Stop scanning lease pages when the session request is canceled.
+
 ## [0.6.1] - 2026-12-29
 
 Released as `v0.6.1`.
