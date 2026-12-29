@@ -162,6 +162,9 @@ func (h *Hub) leases(ctx context.Context, q tide.Query) ([]held, error) {
 	for _, k := range h.order {
 		q.After, q.Limit = "", 1000
 		for {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			page, err := k.t.List(ctx, q)
 			if err != nil {
 				return nil, err

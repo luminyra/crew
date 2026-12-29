@@ -700,3 +700,34 @@ func TestRunningLeaseRenewalAndRedelivery(t *testing.T) {
 	checkExpiry(running, clock.Now().Add(h.cfg.LeaseTTL))
 	checkExpiry(pending, start.Add(h.cfg.AckTimeout))
 }
+
+func TestCloseClearsOnlySessionExecutorCursors(t *testing.T) {
+	h, _, _ := newTestHub(t, NewMemoryStore(), nil)
+	ctx := t.Context()
+	o, err := h.Open(ctx, "worker", Open{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.setCursor("worker", "shell", "first")
+	h.setCursor("other", "shell", "second")
+	if err := h.Close(ctx, o.Session, "done"); err != nil {
+		t.Fatal(err)
+	}
+	if h.cursor("worker", "shell") != "" || h.cursor("other", "shell") != "second" {
+		t.Fatal("closing a session must clear only its executor's cursors")
+	}
+}
+
+func TestHeartbeatCanceledAfterTouch(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	store := &faultStore{MemoryStore: NewMemoryStore(), method: "touch", n: 1, cancel: cancel}
+	h, _, _ := newTestHub(t, store, nil)
+	o, err := h.Open(ctx, "worker", Open{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Heartbeat(ctx, o.Session); !errors.Is(err, context.Canceled) {
+		t.Fatalf("heartbeat during canceled lease scan: %v", err)
+	}
+}
