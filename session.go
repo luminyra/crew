@@ -316,10 +316,10 @@ func (h *Hub) alive(ctx context.Context, s Session) error {
 	} else if !ok {
 		return staleSession(s.Executor, s.Generation)
 	}
-	q := tide.Query{LeaseOwner: s.Executor, States: []tide.State{tide.State(Running)}}
-	// Older Tide stores rely on the expiry check below.
-	if filter, ok := any(q).(interface{ WithLeaseExpiresBy(time.Time) tide.Query }); ok {
-		q = filter.WithLeaseExpiresBy(now.Add(h.cfg.LeaseTTL / 2))
+	q := tide.Query{
+		LeaseOwner:     s.Executor,
+		States:         []tide.State{tide.State(Running)},
+		LeaseExpiresBy: now.Add(h.cfg.LeaseTTL / 2),
 	}
 	held, err := h.leases(ctx, q)
 	if err != nil {
@@ -327,9 +327,6 @@ func (h *Hub) alive(ctx context.Context, s Session) error {
 	}
 	for _, l := range held {
 		p := l.p
-		if p.Lease.Expires.Sub(now) > h.cfg.LeaseTTL/2 {
-			continue
-		}
 		if _, err := l.k.t.Heartbeat(ctx, p.ID, p.Lease, h.cfg.LeaseTTL); err != nil &&
 			!errors.Is(err, tide.ErrStaleLease) && !errors.Is(err, tide.ErrFinished) {
 			return err // a lease the sweeper or a cancel just ended is no error

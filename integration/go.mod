@@ -10,7 +10,7 @@ require (
 	github.com/luminyra/crew v0.6.0
 	github.com/luminyra/dove v0.6.0
 	github.com/luminyra/resil v0.8.1
-	github.com/luminyra/tide v0.5.0
+	github.com/luminyra/tide v0.6.0
 	github.com/luminyra/trans/ws v0.5.1
 	modernc.org/sqlite v1.64.0
 )
