@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-31
+
+Released as `v0.6.3`.
+
 ### Fixed
 
 - The worker acknowledges an interrupt once the handler has returned, not when it cancels the handler's context, so `interrupt.acked` means that the command stopped. It acknowledges at once an interrupt for a command it does not have.
