@@ -328,8 +328,12 @@ cmd, err := hub.Cancel(ctx, "tool.run", id, "user pressed stop")
 A queued command is canceled at once. A delivered or running one is
 canceled too, and its session gets an interrupt: in the next poll
 response, or pushed over the WebSocket. The executor stops the work and
-acknowledges the interrupt; a result it sends instead also counts. The
-command stays `canceled` whatever arrives later. `Cancel` of a finished
+then acknowledges the interrupt; a result it sends instead also counts. The
+command stays `canceled` whatever arrives later. `canceled` does not say
+that the work has stopped: the `interrupt.acked` event does. It does not
+come while a handler ignores the cancellation, nor when the executor opened
+a new session first, which drops the interrupt and reports the command as
+`gone`. `Cancel` of a finished
 command returns `ErrFinished` and the command as it is.
 
 ### Resolve unknown outcomes
@@ -480,7 +484,10 @@ interrupts, or the draining flag changes.
 
 A batch repeats the commands delivered to this session that it has not
 acknowledged yet, in case a response was lost. Interrupts repeat until
-acknowledged. Deduplicate both by `id` and `delivery`.
+acknowledged. Deduplicate both by `id` and `delivery`. Acknowledge an
+interrupt when the command has stopped, or at once if the executor does not
+have it. Until then every poll returns at once with the interrupt: keep
+polling, but wait about a second between polls that bring nothing new.
 
 ### Errors
 
@@ -558,7 +565,8 @@ A cancel:
 application         hub                                  executor
    │ Cancel(A) ────▶ │ A → canceled, interrupt for A       │
                      │ ─── poll response / push ─────────▶ │ {interrupts:[A]}
-                     │ ◀──────── POST /v1/interrupt-ack {A}│ stops A
+                     │                                     │ stops A
+                     │ ◀──────── POST /v1/interrupt-ack {A}│ A has stopped
                      │ ◀──────── POST /v1/result {A} ──────│ (if it finished anyway)
                      │ ── 409 finished, state: canceled ──▶│
 ```
@@ -611,7 +619,8 @@ sends:
 - The first message is a batch with the current draining flag.
 - A pull stays pending until the hub sends commands for it; a new pull
   replaces it. Send a new pull after each batch with commands.
-- Interrupts are pushed once per connection; acknowledge them.
+- Interrupts are pushed once per connection; acknowledge each when its
+  command has stopped.
 - The executor must send something at least every
   `heartbeat_timeout_ms`, such as a pull or a heartbeat; the hub closes a
   silent connection. While the connection is open, the hub counts it as
@@ -627,11 +636,16 @@ sends:
 - it opens a session announcing `Capabilities` and `Info`, and resumes
   the commands it still runs after a reconnect;
 - it polls with `max` set to its free slots out of `Concurrency`, over
-  HTTP or, with `WebSocket`, over a WebSocket;
+  HTTP or, with `WebSocket`, over a WebSocket. A handler uses its slot until
+  it returns, even when the hub canceled the command or took it away;
 - it acknowledges each command before calling `Handler`, at most once per
   delivery;
 - it cancels a job's context with cause `crew.ErrInterrupted` when an
-  interrupt arrives, and acknowledges the interrupt;
+  interrupt arrives, and acknowledges the interrupt once the handler
+  returned, or at once if it does not have the command. Until then it goes
+  on polling, over HTTP at most once a second when only that interrupt comes
+  back. A handler that ignores its context keeps its slot and leaves the
+  interrupt unacknowledged;
 - it reports the handler's output, or its error as `failed` with the code
   of a returned `*crew.Error`, or the error's `errs.Code`, or `error`;
 - it retries results with backoff until the hub answers, across

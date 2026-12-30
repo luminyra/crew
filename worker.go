@@ -26,7 +26,8 @@ import (
 // [*Error] to choose the error code; other errors use their errs.Code, or
 // "error". The context is canceled with cause [ErrInterrupted] when the
 // backend cancels the command, and when the worker stops before the
-// command finished.
+// command finished. The handler keeps its slot, and the backend learns that
+// the command stopped, only when it returns, so return soon after.
 type Handler func(ctx context.Context, job *Job) (output any, err error)
 
 // Error makes an *Error usable as a Go error, so a Handler can return one.
@@ -101,7 +102,8 @@ type Worker struct {
 	// Capabilities and Info are announced with every new session.
 	Capabilities []Capability
 	Info         any
-	// Concurrency is how many commands run at once. Zero means 1.
+	// Concurrency is how many commands run at once. A command counts until
+	// its handler returns, even when it was canceled. Zero means 1.
 	Concurrency int
 	// WebSocket uses the WebSocket mode, in which the hub pushes commands
 	// and interrupts, instead of HTTP long polling.
@@ -146,7 +148,8 @@ func (w *Worker) Run(ctx context.Context) error {
 	if w.Concurrency < 0 {
 		return invalid("negative Concurrency")
 	}
-	r := &run{w: w, jobs: map[string]*jobState{}, changed: make(chan struct{}), log: w.Logger}
+	r := &run{w: w, jobs: map[string]*jobState{}, handlers: map[string]int{}, interrupts: map[string]Ref{},
+		changed: make(chan struct{}), log: w.Logger}
 	if r.log == nil {
 		r.log = slog.Default()
 	}
@@ -235,19 +238,23 @@ type run struct {
 	stopJobs context.CancelCauseFunc
 	wg       sync.WaitGroup
 
-	mu        sync.Mutex
-	link      link // nil while disconnected
-	gen       int64
-	jobs      map[string]*jobState
-	changed   chan struct{}      // closed and replaced when link or jobs change
-	fullPoll  context.CancelFunc // stops an interrupt-only poll when capacity returns
-	draining  bool
-	abandoned bool
+	mu         sync.Mutex
+	link       link // nil while disconnected
+	gen        int64
+	jobs       map[string]*jobState
+	handlers   map[string]int     // handlers that have not returned, by command ID
+	interrupts map[string]Ref     // interrupts to acknowledge once the command's handlers returned, by command ID
+	changed    chan struct{}      // closed and replaced when link, jobs or interrupts change
+	fullPoll   context.CancelFunc // stops an interrupt-only poll when capacity returns
+	draining   bool
+	abandoned  bool
 }
 
 type jobState struct {
 	job    *Job
 	cancel context.CancelCauseFunc
+	// running is set until the handler returns. A saved result has none.
+	running bool
 }
 
 func (r *run) notify() {
@@ -259,6 +266,22 @@ func (r *run) current() (link, <-chan struct{}) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.link, r.changed
+}
+
+// busy counts the slots in use: those of running handlers, including ones
+// whose job is gone or was delivered again, and those of jobs that report
+// their results. It runs under mu.
+func (r *run) busy() int {
+	n := 0
+	for _, handlers := range r.handlers {
+		n += handlers
+	}
+	for _, j := range r.jobs {
+		if !j.running {
+			n++
+		}
+	}
+	return n
 }
 
 // restore occupies a slot per saved delivery before the first Open.
@@ -375,7 +398,7 @@ func (r *run) session(ctx context.Context) (bool, error) {
 	for _, g := range opened.Gone {
 		if j := r.jobs[g.ID]; j != nil && j.job.ref() == g {
 			j.cancel(ErrStaleDelivery)
-			delete(r.jobs, g.ID)
+			delete(r.jobs, g.ID) // a running handler keeps its slot
 		}
 	}
 	draining := r.draining
@@ -406,15 +429,20 @@ func (r *run) session(ctx context.Context) (bool, error) {
 			return served, err
 		}
 		served = true
+		repeated := len(b.Interrupts) > 0 && len(b.Commands) == 0
 		for _, i := range b.Interrupts {
-			r.mu.Lock()
-			if j := r.jobs[i.ID]; j != nil {
-				j.cancel(ErrInterrupted)
+			ref := Ref{Kind: i.Kind, ID: i.ID, Delivery: i.Delivery}
+			stopped, known := r.interrupt(ref)
+			repeated = repeated && known
+			if !stopped {
+				continue // the last handler to return acknowledges it
 			}
-			r.mu.Unlock()
-			if err := l.call(ctx, opInterruptAck, Ref{Kind: i.Kind, ID: i.ID, Delivery: i.Delivery}, nil); err != nil {
+			if err := l.call(ctx, opInterruptAck, ref, nil); err != nil {
 				return served, err
 			}
+		}
+		if repeated {
+			r.pause(ctx, min(wait, repeatDelay))
 		}
 		for _, c := range b.Commands {
 			if err := r.accept(ctx, l, c); err != nil {
@@ -424,11 +452,55 @@ func (r *run) session(ctx context.Context) (bool, error) {
 	}
 }
 
+// repeatDelay spaces polls while a handler takes its time to stop. Over HTTP
+// the hub answers every poll at once until the interrupt is acknowledged.
+const repeatDelay = time.Second
+
+// interrupt cancels the job of an interrupted command. It reports whether
+// none of the command's handlers runs, and else whether the interrupt was
+// received before.
+func (r *run) interrupt(ref Ref) (stopped, known bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if j := r.jobs[ref.ID]; j != nil {
+		j.cancel(ErrInterrupted)
+	}
+	if _, known = r.interrupts[ref.ID]; known {
+		return false, true
+	}
+	if r.handlers[ref.ID] == 0 {
+		return true, false
+	}
+	r.interrupts[ref.ID] = ref
+	return false, false
+}
+
+// pause waits for d, or until no interrupt waits for a handler any more.
+func (r *run) pause(ctx context.Context, d time.Duration) {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	for {
+		r.mu.Lock()
+		waiting, changed := len(r.interrupts) > 0, r.changed
+		r.mu.Unlock()
+		if !waiting {
+			return
+		}
+		select {
+		case <-changed:
+		case <-t.C:
+			return
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
 // poll still listens for interrupts at capacity. When a slot opens, ask
 // for work immediately instead of waiting for the full long-poll timeout.
 func (r *run) poll(ctx context.Context, l link, wait time.Duration) (wireBatch, error) {
 	r.mu.Lock()
-	free := max(r.w.Concurrency, 1) - len(r.jobs)
+	free := max(r.w.Concurrency, 1) - r.busy()
 	if r.draining {
 		r.mu.Unlock()
 		return l.poll(ctx, 0, wait)
@@ -479,18 +551,25 @@ func (r *run) accept(ctx context.Context, l link, c wireCommand) error {
 	if old := r.jobs[c.ID]; old != nil {
 		old.cancel(ErrStaleDelivery)
 	}
-	r.jobs[c.ID] = &jobState{job: job, cancel: cancel}
+	j = &jobState{job: job, cancel: cancel, running: true}
+	r.jobs[c.ID] = j
+	r.handlers[c.ID]++
 	r.notify()
 	r.mu.Unlock()
-	r.wg.Go(func() { r.execute(jctx, cancel, job) })
+	r.wg.Go(func() { r.execute(jctx, j) })
 	return nil
 }
 
 // execute runs a job and reports its result until the hub has it.
-func (r *run) execute(ctx context.Context, cancel context.CancelCauseFunc, job *Job) {
-	defer cancel(nil)
+func (r *run) execute(ctx context.Context, j *jobState) {
+	job := j.job
+	defer j.cancel(nil)
 	res := PendingResult{Ref: job.ref(), ResultID: newResultID(), State: Succeeded}
 	out, err := r.call(ctx, job)
+	defer r.forget(job)
+	if !r.returned(j) {
+		return
+	}
 	if err != nil {
 		res.State = Failed
 		res.Error = errorOf(err)
@@ -502,7 +581,6 @@ func (r *run) execute(ctx context.Context, cancel context.CancelCauseFunc, job *
 			res.Output = b
 		}
 	}
-	defer r.forget(job)
 	if store := r.w.Results; store != nil {
 		for attempt := 1; ; attempt++ {
 			if err := store.Save(r.jobsCtx, res); err == nil {
@@ -515,6 +593,63 @@ func (r *run) execute(ctx context.Context, cancel context.CancelCauseFunc, job *
 		}
 	}
 	r.report(ctx, job, res, false)
+}
+
+// returned records that the handler of j returned. If the command was
+// interrupted, the last of its handlers acknowledges that. returned reports
+// whether to send the result: an interrupted command is canceled, and a
+// result would tell the hub that it stopped while another handler, of an
+// earlier delivery, still runs.
+func (r *run) returned(j *jobState) bool {
+	id := j.job.ID
+	r.mu.Lock()
+	j.running = false
+	if r.handlers[id]--; r.handlers[id] == 0 {
+		delete(r.handlers, id)
+	}
+	left := r.handlers[id]
+	ref, interrupted := r.interrupts[id]
+	if r.jobs[id] != j {
+		r.freed()
+	}
+	r.mu.Unlock()
+	if !interrupted {
+		return true
+	}
+	if left == 0 {
+		r.ackInterrupt(ref)
+	}
+	return left == 0
+}
+
+// ackInterrupt acknowledges an interrupt through the current session, or a
+// later one, until the hub answers.
+func (r *run) ackInterrupt(ref Ref) {
+	defer func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		delete(r.interrupts, ref.ID)
+		r.notify()
+	}()
+	for attempt := 1; ; attempt++ {
+		l, changed := r.current()
+		var err error
+		if l != nil {
+			err = l.call(r.jobsCtx, opInterruptAck, ref, nil)
+			if err == nil || errors.Is(err, ErrInvalid) {
+				return
+			}
+		}
+		if l == nil || errors.Is(err, ErrStaleSession) {
+			select { // wait for the next session
+			case <-changed:
+			case <-r.jobsCtx.Done():
+				return
+			}
+		} else if !r.w.Backoff.Wait(r.jobsCtx, attempt) {
+			return
+		}
+	}
 }
 
 // report keeps a saved result across disconnects and shutdown. Only an
@@ -588,11 +723,16 @@ func (r *run) forget(job *Job) {
 	defer r.mu.Unlock()
 	if j := r.jobs[job.ID]; j != nil && j.job == job {
 		delete(r.jobs, job.ID)
-		if r.fullPoll != nil {
-			r.fullPoll()
-		}
-		r.notify()
+		r.freed()
 	}
+}
+
+// freed tells the poll loop that a slot opened. It runs under mu.
+func (r *run) freed() {
+	if r.fullPoll != nil {
+		r.fullPoll()
+	}
+	r.notify()
 }
 
 func (r *run) drain(ctx context.Context) {

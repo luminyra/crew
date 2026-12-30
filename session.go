@@ -63,7 +63,8 @@ type Opened struct {
 // moved to the new session if listed in Open.Resume, and otherwise
 // released per their kind: unacknowledged ones return to the queue,
 // acknowledged idempotent ones are queued again within MaxAttempts, and
-// acknowledged ones that are not idempotent become Unknown.
+// acknowledged ones that are not idempotent become Unknown. Pending
+// interrupts are dropped: Opened.Gone tells the executor what to stop.
 func (h *Hub) Open(ctx context.Context, executorID string, o Open) (Opened, error) {
 	if executorID == "" {
 		return Opened{}, invalid("empty executor ID")
@@ -362,7 +363,8 @@ type Batch struct {
 	// a response was lost. Deduplicate them by ID and Delivery.
 	Commands []Assignment
 	// Interrupts lists commands to stop. Acknowledge each with
-	// AckInterrupt; they repeat until then.
+	// AckInterrupt once it stopped; they repeat until then, and Poll
+	// returns at once.
 	Interrupts []Interrupt
 	// Draining reports that the session takes no new commands.
 	Draining bool
